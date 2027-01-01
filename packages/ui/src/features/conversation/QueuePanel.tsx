@@ -1,0 +1,604 @@
+import { providerDisplayName } from "@openbot/contracts/agent-providers";
+import { expandAttachmentReferences } from "@openbot/contracts/attachment-references";
+import { expandChatTagReferences } from "@openbot/contracts/chat-tag-references";
+import {
+  isQueueWorkHold,
+  type QueueDelivery,
+  type QueueHold,
+  type QueueWait,
+  type QueueWorkHold,
+  queuedMessageRunsInNewThread,
+} from "@openbot/contracts/ipc";
+import type { AppTextKey } from "@openbot/i18n";
+import { Button, ConfirmDialog, LabelTooltip, LabelTooltipTrigger, Plus } from "@openbot/ui";
+import { prefersReducedMotion } from "@openbot/ui/utils";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show, untrack } from "solid-js";
+import { createVerticalDragScroll } from "../../components/createDragScroll";
+import { createVerticalDragPreview } from "../../components/createVerticalDragPreview";
+import {
+  closestSlotId,
+  type DragSlot,
+  dragStep,
+  moveToTarget,
+  type Reorder,
+  swapNeighbor,
+} from "../../components/vertical-reorder";
+import type { ComposerAgent, ComposerSkill } from "../../data";
+import { useText } from "../../text";
+import { formatUsageReset } from "../account/account-usage-view";
+import { fileBadge } from "./AttachmentCards";
+import { EditIcon, QueueIcon, SteerIcon, TrashIcon } from "./ConversationIcons";
+import { createSmoothHeightResize } from "./createSmoothHeightResize";
+
+const WORK_HOLD_TEXT = {
+  "server-busy": "conversation.threads.hold.serverBusy",
+  "turn-limit": "queue.hold.turnLimit",
+  "agent-busy": "conversation.threads.hold.agentBusy",
+  "one-turn": "conversation.threads.hold.oneTurn",
+} as const satisfies Record<QueueWorkHold, AppTextKey>;
+
+export interface QueueUsageLimitWait {
+  resetsAt: number | null;
+  nextModel?: string | undefined;
+  onChange?: (() => void) | undefined;
+}
+
+interface QueuePanelProps {
+  deliveries: QueueDelivery[];
+  hold?: QueueHold | null | undefined;
+  usageLimitWait?: QueueUsageLimitWait | undefined;
+  agents?: ComposerAgent[];
+  skills?: ComposerSkill[] | undefined;
+  editingDeliveryId?: string | null | undefined;
+  canSteer: boolean;
+  onSteer?: ((deliveryId: string) => void) | undefined;
+  sendsNow?: boolean | undefined;
+  wait?: QueueWait | null | undefined;
+  routineThread?: boolean | undefined;
+  onRunAsTask?: ((deliveryId: string) => void) | undefined;
+  onCancel: (deliveryId: string) => void;
+  onEdit?: ((delivery: QueueDelivery) => void) | undefined;
+  onReorder: (deliveryIds: string[]) => void;
+  variant?: "docked" | "floating";
+}
+
+interface QueueRow {
+  id: string;
+  delivery: QueueDelivery;
+}
+
+function withoutIds(ids: readonly string[]) {
+  return (current: ReadonlySet<string>): ReadonlySet<string> => {
+    const remaining = new Set(current);
+    for (const id of ids) remaining.delete(id);
+    return remaining;
+  };
+}
+
+export function QueuePanel(props: QueuePanelProps) {
+  const { t, format } = useText();
+  const steerFailedReason = () =>
+    t(
+      props.wait?.cause === "routine"
+        ? "queue.item.steerFallback.routineRun"
+        : props.wait?.cause === "agent"
+          ? "queue.item.steerFallback.agentRequest"
+          : props.wait?.cause === "report"
+            ? "queue.item.steerFallback.agentReport"
+            : "queue.item.steerFallback.steerFailed",
+    );
+  const notSteered = (delivery: QueueDelivery) =>
+    delivery.status === "queued" &&
+    (delivery.steerFallback === "steer-failed" ||
+      (props.wait?.marksUserMessages === true && delivery.sender.kind === "user"));
+  const [deleteHeldId, setDeleteHeldId] = createSignal<string | null>(null);
+  const [draggedId, setDraggedId] = createSignal<string | null>(null);
+  const [dragOverId, setDragOverId] = createSignal<string | null>(null);
+  const [announcement, setAnnouncement] = createSignal("");
+  const [enteringIds, setEnteringIds] = createSignal<ReadonlySet<string>>(new Set());
+  const [removingIds, setRemovingIds] = createSignal<ReadonlySet<string>>(new Set());
+  const [editingExitId, setEditingExitId] = createSignal<string | null>(null);
+  const [hiddenEditingId, setHiddenEditingId] = createSignal<string | null>(null);
+  let queueList: HTMLDivElement | undefined;
+  let queueResizeContainer: HTMLDivElement | undefined;
+  let dragSlots: DragSlot[] = [];
+  let dragStartScrollTop = 0;
+  const dragScroll = createVerticalDragScroll(() => (draggedId() ? queueList : undefined), updateDragTarget);
+  const dragPreview = createVerticalDragPreview();
+  let editingExitTimer: ReturnType<typeof setTimeout> | undefined;
+  const removalTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const animationTimers = new Set<ReturnType<typeof setTimeout>>();
+
+  const sourceDeliveries = createMemo(() =>
+    props.deliveries
+      .filter((delivery) => delivery.status === "queued" || delivery.status === "starting")
+      .sort((left, right) => {
+        const leftPosition = left.position ?? Number.MAX_SAFE_INTEGER;
+        const rightPosition = right.position ?? Number.MAX_SAFE_INTEGER;
+        return leftPosition - rightPosition || left.createdAt.localeCompare(right.createdAt);
+      })
+      .map((delivery) => ({ id: delivery.id, delivery })),
+  );
+  const initialSourceDeliveries = untrack(sourceDeliveries);
+  const [renderedDeliveries, setRenderedDeliveries] = createSignal<QueueRow[]>(initialSourceDeliveries);
+  const visibleDeliveries = createMemo(() =>
+    renderedDeliveries()
+      .filter((row) => row.id !== hiddenEditingId())
+      .map((row) => row.delivery),
+  );
+  let knownSourceIds = new Set(initialSourceDeliveries.map((row) => row.id));
+
+  const editedElsewhere = (delivery: QueueDelivery) =>
+    Boolean(delivery.editing) && delivery.id !== props.editingDeliveryId;
+  const headEdited = createMemo(
+    () =>
+      Boolean(props.sendsNow) && Boolean(props.deliveries.find((delivery) => delivery.status === "queued")?.editing),
+  );
+  const queueIds = createMemo(() =>
+    visibleDeliveries()
+      .filter(
+        (delivery) =>
+          delivery.status === "queued" && delivery.id !== props.editingDeliveryId && !editedElsewhere(delivery),
+      )
+      .map((delivery) => delivery.id),
+  );
+
+  createEffect(
+    () => props.editingDeliveryId ?? null,
+    (editingId) => {
+      if (editingExitTimer) clearTimeout(editingExitTimer);
+      editingExitTimer = undefined;
+      if (!editingId) {
+        const restoredId = untrack(hiddenEditingId);
+        setEditingExitId(null);
+        setHiddenEditingId(null);
+        if (restoredId) {
+          setEnteringIds((current) => new Set([...current, restoredId]));
+          scheduleAnimationCleanup(() => setEnteringIds(withoutIds([restoredId])));
+        }
+        return;
+      }
+
+      setHiddenEditingId(null);
+      setEditingExitId(editingId);
+      if (prefersReducedMotion()) {
+        setHiddenEditingId(editingId);
+        setEditingExitId(null);
+        return;
+      }
+      editingExitTimer = setTimeout(() => {
+        editingExitTimer = undefined;
+        if (props.editingDeliveryId !== editingId) return;
+        setHiddenEditingId(editingId);
+        setEditingExitId(null);
+      }, 200);
+    },
+  );
+
+  createEffect(
+    () => sourceDeliveries(),
+    (rows) => {
+      const current = untrack(renderedDeliveries);
+      const nextIds = new Set(rows.map((row) => row.id));
+      const restoredIds = new Set([...nextIds].filter((id) => removalTimers.has(id)));
+      const addedIds = rows
+        .filter((row) => !knownSourceIds.has(row.id) && !restoredIds.has(row.id))
+        .map((row) => row.id);
+      knownSourceIds = nextIds;
+
+      for (const id of nextIds) {
+        const timer = removalTimers.get(id);
+        if (!timer) continue;
+        clearTimeout(timer);
+        removalTimers.delete(id);
+        setRemovingIds(withoutIds([id]));
+      }
+
+      const retainedExits: Array<{ row: QueueRow; index: number }> = [];
+      for (const [index, row] of current.entries()) {
+        if (nextIds.has(row.id)) continue;
+        if (prefersReducedMotion()) continue;
+        retainedExits.push({ row, index });
+        if (removalTimers.has(row.id)) continue;
+        setRemovingIds((ids) => new Set([...ids, row.id]));
+        const timer = setTimeout(() => {
+          removalTimers.delete(row.id);
+          setRenderedDeliveries((items) => items.filter((item) => item.id !== row.id));
+          setRemovingIds(withoutIds([row.id]));
+        }, 200);
+        removalTimers.set(row.id, timer);
+      }
+
+      const nextRendered = [...rows];
+      for (const { row, index } of retainedExits) {
+        nextRendered.splice(Math.min(index, nextRendered.length), 0, row);
+      }
+      setRenderedDeliveries(nextRendered);
+
+      if (addedIds.length > 0) {
+        setEnteringIds((current) => new Set([...current, ...addedIds]));
+        scheduleAnimationCleanup(() => setEnteringIds(withoutIds(addedIds)));
+      }
+    },
+  );
+
+  onCleanup(() => {
+    dragScroll.stop();
+    dragPreview.stop();
+    if (editingExitTimer) clearTimeout(editingExitTimer);
+    for (const timer of removalTimers.values()) clearTimeout(timer);
+    for (const timer of animationTimers) clearTimeout(timer);
+  });
+
+  createSmoothHeightResize({
+    container: () => queueResizeContainer,
+    content: () => queueList,
+    skip: () => Boolean(queueList?.querySelector(".agent-queue-item-removing")),
+  });
+
+  function scheduleAnimationCleanup(callback: () => void) {
+    const timer = setTimeout(() => {
+      animationTimers.delete(timer);
+      callback();
+    }, 200);
+    animationTimers.add(timer);
+  }
+
+  function measureDragSlots() {
+    if (!queueList) return;
+    dragStartScrollTop = queueList.scrollTop;
+    dragSlots = [];
+    for (const row of queueList.querySelectorAll<HTMLFieldSetElement>('.agent-queue-item[draggable="true"]')) {
+      const id = row.dataset.queueDeliveryId;
+      if (!id) continue;
+      const rect = row.getBoundingClientRect();
+      dragSlots.push({ id, centerY: rect.top + rect.height / 2 });
+    }
+  }
+
+  function updateDragTarget(clientY: number) {
+    if (!queueList) return;
+    const closestId = closestSlotId(dragSlots, clientY, queueList.scrollTop - dragStartScrollTop);
+    if (closestId && dragOverId() !== closestId) setDragOverId(closestId);
+  }
+
+  function setDragPreview(event: DragEvent & { currentTarget: HTMLFieldSetElement }) {
+    if (!queueList) return;
+    dragPreview.start({
+      bounds: queueList,
+      className: "agent-queue-drag-preview",
+      event,
+      source: event.currentTarget,
+    });
+  }
+
+  function reorder(next: Reorder | null) {
+    if (!next) return;
+    props.onReorder(next.ids);
+    setAnnouncement(t("queue.moved", { position: next.position, total: next.ids.length }));
+  }
+
+  function requestCancel(deliveryId: string) {
+    if (removingIds().has(deliveryId)) return;
+    props.onCancel(deliveryId);
+  }
+
+  function messagePreview(delivery: QueueDelivery): string {
+    const agentNames = new Map((props.agents ?? []).map((agent) => [agent.id, agent.name]));
+    const skillNames = new Map((props.skills ?? []).map((skill) => [skill.skillId, skill.name]));
+    const text = expandAttachmentReferences(
+      expandChatTagReferences(delivery.text.trim(), (reference) => {
+        if (reference.kind === "quote") return `“${reference.name}”`;
+        return reference.kind === "agent" ? agentNames.get(reference.id) : skillNames.get(reference.id);
+      }),
+    );
+    return text || delivery.attachments.map((attachment) => attachment.name).join(", ") || t("queue.attachment");
+  }
+
+  function holdText(hold: QueueHold): string {
+    if (hold.reason === "provider-restart")
+      return t("queue.hold.providerRestart", { provider: providerDisplayName(hold.provider) });
+    if (hold.reason === "sign-in") return t("queue.hold.signIn", { provider: providerDisplayName(hold.provider) });
+    if (hold.reason !== "channel-task") return t(WORK_HOLD_TEXT[hold.reason]);
+    const name = (props.agents ?? []).find((agent) => agent.id === hold.agentId)?.name;
+    return name
+      ? t("queue.hold.named", { name, channel: hold.channelName })
+      : t("queue.hold.unnamed", { channel: hold.channelName });
+  }
+
+  const shownHold = () => (props.usageLimitWait && isQueueWorkHold(props.hold?.reason) ? null : props.hold);
+
+  function usageLimitText(wait: QueueUsageLimitWait): string {
+    if (wait.nextModel) return t("conversation.header.modelAfterWorkDetail", { next: wait.nextModel });
+    const reset = formatUsageReset(wait.resetsAt, { t, format });
+    return reset ? t("queue.hold.usageLimitReset", { reset }) : t("queue.hold.usageLimit");
+  }
+
+  return (
+    <>
+      <section
+        class={[
+          "agent-queue-panel",
+          {
+            "agent-queue-panel-dragging": Boolean(draggedId()),
+          },
+        ]}
+        data-variant={props.variant ?? "docked"}
+        aria-label={t("queue.label")}
+        onDragOver={(event) => {
+          if (!draggedId()) return;
+          event.preventDefault();
+          if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+          dragPreview.move(event.clientY);
+          updateDragTarget(event.clientY);
+          dragScroll.update(event.clientY);
+        }}
+        onDrop={(event) => {
+          event.preventDefault();
+          const targetId = dragOverId();
+          if (targetId) reorder(moveToTarget(queueIds(), draggedId(), targetId));
+          setDraggedId(null);
+          setDragOverId(null);
+          dragScroll.stop();
+          dragPreview.stop();
+        }}
+      >
+        <Show when={shownHold()}>
+          {(hold) => (
+            <p class="agent-queue-hold" role="status">
+              {holdText(hold())}
+            </p>
+          )}
+        </Show>
+        <Show when={!shownHold() && props.usageLimitWait}>
+          {(wait) => (
+            <div class="agent-queue-limit">
+              <p class="agent-queue-hold" role="status">
+                {usageLimitText(wait())}
+              </p>
+              <Show when={wait().onChange}>
+                {(change) => (
+                  <Button variant="ghost" size="sm" type="button" onClick={() => change()()}>
+                    {t("queue.hold.usageLimitChange")}
+                  </Button>
+                )}
+              </Show>
+            </div>
+          )}
+        </Show>
+        <div class="agent-queue-panel-resize" ref={(element) => (queueResizeContainer = element)}>
+          <div class="agent-queue-panel-list" ref={(element) => (queueList = element)}>
+            <For each={visibleDeliveries()}>
+              {(delivery) => {
+                const firstAttachment = () => delivery.attachments[0];
+                const removing = () => removingIds().has(delivery.id) || editingExitId() === delivery.id;
+                const editing = () => editedElsewhere(delivery);
+                const actionable = () => delivery.status === "queued" && !editing();
+                return (
+                  <fieldset
+                    class={[
+                      "agent-queue-item",
+                      {
+                        "agent-queue-item-dragging": draggedId() === delivery.id,
+                        "agent-queue-item-drag-over": dragOverId() === delivery.id,
+                        "agent-queue-item-entering": enteringIds().has(delivery.id),
+                        "agent-queue-item-removing": removing(),
+                        "agent-queue-item-steering": delivery.status === "starting",
+                        "agent-queue-item-editing": editing(),
+                        "agent-queue-item-has-attachment": Boolean(firstAttachment()),
+                      },
+                    ]}
+                    style={{ "--queue-drag-step": dragStep(queueIds(), delivery.id, draggedId(), dragOverId()) }}
+                    data-queue-delivery-id={delivery.id}
+                    draggable={actionable() && !removing() ? "true" : "false"}
+                    disabled={removing()}
+                    aria-hidden={removing() ? "true" : undefined}
+                    inert={removing() ? true : undefined}
+                    onDragStart={(event) => {
+                      if (!actionable()) return;
+                      if (event.target instanceof Element && event.target.closest(".agent-queue-actions")) {
+                        event.preventDefault();
+                        return;
+                      }
+                      event.dataTransfer?.setData("text/plain", delivery.id);
+                      if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+                      measureDragSlots();
+                      setDragPreview(event);
+                      setDraggedId(delivery.id);
+                      setDragOverId(delivery.id);
+                    }}
+                    onDragEnd={() => {
+                      setDraggedId(null);
+                      setDragOverId(null);
+                      dragScroll.stop();
+                      dragPreview.stop();
+                    }}
+                    onKeyDown={(event) => {
+                      if (!actionable() || !event.altKey) return;
+                      if (event.key === "ArrowUp") {
+                        event.preventDefault();
+                        reorder(swapNeighbor(queueIds(), delivery.id, -1));
+                      } else if (event.key === "ArrowDown") {
+                        event.preventDefault();
+                        reorder(swapNeighbor(queueIds(), delivery.id, 1));
+                      }
+                    }}
+                    tabindex={delivery.status === "queued" && !removing() ? 0 : -1}
+                    aria-label={t(editing() ? "queue.item.labelEditing" : "queue.item.label", {
+                      position: delivery.position ?? "",
+                      preview: messagePreview(delivery),
+                    })}
+                  >
+                    <span class="agent-queue-icon" aria-hidden="true">
+                      <QueueIcon />
+                    </span>
+                    <Show when={firstAttachment()}>
+                      {(attachment) => (
+                        <span class="agent-queue-attachment" aria-hidden="true">
+                          <Show
+                            when={attachment().previewKind === "image" && attachment().previewUrl}
+                            fallback={<span>{fileBadge(attachment())}</span>}
+                          >
+                            <img src={attachment().previewUrl ?? ""} alt="" />
+                          </Show>
+                        </span>
+                      )}
+                    </Show>
+                    <span class="agent-queue-message" title={messagePreview(delivery)}>
+                      {messagePreview(delivery)}
+                    </span>
+                    <div class="agent-queue-actions">
+                      <Show when={editing()}>
+                        <span class="agent-queue-editing-badge">{t("queue.item.editing")}</span>
+                      </Show>
+                      <Show when={!editing() && notSteered(delivery)}>
+                        <span class="agent-queue-editing-badge" title={steerFailedReason()}>
+                          {t("queue.item.notSteered")}
+                          <span class="sr-only"> {steerFailedReason()}</span>
+                        </span>
+                      </Show>
+                      <Show when={!(props.routineThread && delivery.sender.kind === "routine") && props.onSteer}>
+                        {(steer) => {
+                          const steerWaitsForRoutine = () =>
+                            !props.sendsNow && props.wait?.cause === "routine" && !props.canSteer;
+                          const steerTooltip = () =>
+                            t(
+                              props.sendsNow
+                                ? "queue.item.sendNowTooltip"
+                                : steerWaitsForRoutine()
+                                  ? "queue.item.steerFallback.routineRun"
+                                  : "queue.item.steerTooltip",
+                            );
+                          const steerLabel = () =>
+                            t(props.sendsNow ? "queue.item.sendNowLabel" : "queue.item.steerLabel", {
+                              position: delivery.position ?? "",
+                            });
+                          const steerContent = () => (
+                            <>
+                              <SteerIcon />
+                              <span>
+                                {props.sendsNow
+                                  ? t("queue.item.sendNow")
+                                  : delivery.status === "starting"
+                                    ? t("queue.item.steering")
+                                    : t("queue.item.steer")}
+                              </span>
+                            </>
+                          );
+                          return (
+                            <LabelTooltip content={steerTooltip()}>
+                              <Show
+                                when={steerWaitsForRoutine()}
+                                fallback={
+                                  <LabelTooltipTrigger
+                                    as={Button}
+                                    variant="ghost"
+                                    type="button"
+                                    class="agent-queue-steer"
+                                    disabled={!props.canSteer || !actionable() || headEdited()}
+                                    aria-label={steerLabel()}
+                                    onClick={() => steer()(delivery.id)}
+                                  >
+                                    {steerContent()}
+                                  </LabelTooltipTrigger>
+                                }
+                              >
+                                <LabelTooltipTrigger
+                                  as="span"
+                                  role="group"
+                                  tabindex={0}
+                                  class="agent-queue-steer-reason"
+                                  aria-label={steerTooltip()}
+                                >
+                                  <Button
+                                    variant="ghost"
+                                    type="button"
+                                    class="agent-queue-steer"
+                                    disabled
+                                    aria-label={steerLabel()}
+                                  >
+                                    {steerContent()}
+                                  </Button>
+                                </LabelTooltipTrigger>
+                              </Show>
+                            </LabelTooltip>
+                          );
+                        }}
+                      </Show>
+                      <Show when={queuedMessageRunsInNewThread(delivery) && props.onRunAsTask}>
+                        {(runAsTask) => (
+                          <LabelTooltip content={t("queue.item.runAsTask")}>
+                            <LabelTooltipTrigger
+                              as={Button}
+                              variant="ghost"
+                              type="button"
+                              class="agent-queue-icon-button agent-queue-run-as-task"
+                              disabled={!actionable()}
+                              aria-label={t("queue.item.runAsTaskLabel", { position: delivery.position ?? "" })}
+                              onClick={() => runAsTask()(delivery.id)}
+                            >
+                              <Plus aria-hidden="true" />
+                            </LabelTooltipTrigger>
+                          </LabelTooltip>
+                        )}
+                      </Show>
+                      <LabelTooltip content={t("queue.item.deleteTooltip")}>
+                        <LabelTooltipTrigger
+                          as={Button}
+                          variant="destructive-ghost"
+                          type="button"
+                          class="agent-queue-icon-button agent-queue-delete"
+                          disabled={delivery.status !== "queued"}
+                          data-cuelume-tap="close"
+                          aria-label={t("queue.item.deleteLabel", { position: delivery.position ?? "" })}
+                          onClick={() => {
+                            if (editing()) setDeleteHeldId(delivery.id);
+                            else requestCancel(delivery.id);
+                          }}
+                        >
+                          <TrashIcon />
+                        </LabelTooltipTrigger>
+                      </LabelTooltip>
+                      <Show when={props.onEdit}>
+                        <LabelTooltip content={t("queue.item.editTooltip")}>
+                          <LabelTooltipTrigger
+                            as={Button}
+                            variant="ghost"
+                            type="button"
+                            class="agent-queue-icon-button agent-queue-edit"
+                            disabled={!actionable()}
+                            aria-label={t("queue.item.editLabel", { position: delivery.position ?? "" })}
+                            onClick={() => props.onEdit?.(delivery)}
+                          >
+                            <EditIcon />
+                          </LabelTooltipTrigger>
+                        </LabelTooltip>
+                      </Show>
+                    </div>
+                  </fieldset>
+                );
+              }}
+            </For>
+          </div>
+        </div>
+        <div class="sr-only" role="status" aria-live="polite" aria-atomic="true">
+          {announcement()}
+        </div>
+      </section>
+      <ConfirmDialog
+        open={deleteHeldId() !== null}
+        onCancel={() => setDeleteHeldId(null)}
+        onConfirm={() => {
+          const id = deleteHeldId();
+          setDeleteHeldId(null);
+          if (id) requestCancel(id);
+        }}
+        title={t("queue.deleteHeld.title")}
+        description={t("queue.deleteHeld.body")}
+        confirmLabel={t("common.delete")}
+        cancelLabel={t("queue.deleteHeld.keep")}
+        initialFocus="cancel"
+      />
+    </>
+  );
+}

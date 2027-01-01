@@ -1,0 +1,302 @@
+import { createHash } from "node:crypto";
+import { INPUT_LIMITS } from "@openbot/contracts/input-limits";
+import {
+  type AgentSummary,
+  AVATAR_HUES,
+  CHANNEL_ICON_NAMES,
+  type Channel,
+  type ChannelDraft,
+  isAvatarHue,
+} from "@openbot/contracts/ipc";
+import { sourceText } from "@openbot/i18n/source";
+import { Effect } from "effect";
+import { z } from "zod";
+import type { ChannelService } from "../channel-service";
+import type { DynamicToolCallParams } from "../protocol";
+import { type AvatarImageDecoder, loadAvatarFile } from "./avatar-file";
+import { nearChannelMessage } from "./near-channel";
+import { openBotToolResult } from "./openbot-tool-result";
+import { AVATAR_HUE_CHOICES, profileToolErrorMessage } from "./profile-tools";
+import { toolCallIdempotencyKey } from "./tool-call-idempotency";
+import { ToolOperationFailed, toToolOperationFailed } from "./tool-operation";
+import { unknownAgentMessage } from "./unknown-agent";
+
+export const CHANNEL_AGENT_TOOL_NAMES: ReadonlySet<string> = new Set(["create_channel", "update_channel"]);
+
+const agentId = z.string().trim().min(1).max(INPUT_LIMITS.identifier);
+const agentIds = z
+  .array(agentId)
+  .max(INPUT_LIMITS.hostAgents)
+  .refine((ids) => new Set(ids).size === ids.length, "Pass each agent id once.");
+
+function fitsStoredLength(limit: number) {
+  return (value: string, context: z.RefinementCtx) => {
+    if (value.length > limit && Array.from(value).length <= limit)
+      context.addIssue({ code: "too_big", origin: "string", maximum: limit, inclusive: true, input: value });
+  };
+}
+
+const channelFields = {
+  name: z.string().trim().min(1).max(INPUT_LIMITS.agentName).superRefine(fitsStoredLength(INPUT_LIMITS.agentName)),
+  title: z.string().trim().max(INPUT_LIMITS.agentTitle).superRefine(fitsStoredLength(INPUT_LIMITS.agentTitle)),
+  instructions: z.string().trim().max(INPUT_LIMITS.agentDescription).describe("Channel purpose and rules."),
+  isolated: z.boolean().describe("Keep channel memories isolated."),
+  icon: z.strictObject({
+    name: z.enum(CHANNEL_ICON_NAMES),
+    hue: z
+      .number()
+      .int()
+      .refine(isAvatarHue, `Invalid hue. Use the nearest of ${AVATAR_HUE_CHOICES}.`)
+      .describe(`Hue: ${AVATAR_HUES.join("/")}.`),
+  }),
+  imagePath: z.string().trim().min(1).max(INPUT_LIMITS.path),
+};
+
+const ICON_TEXT = "Icon picture (replaces image).";
+const IMAGE_TEXT = "PNG/JPEG/WebP <=512 KB.";
+
+export const listChannelsToolSchema = z.object({
+  archived: z.boolean().describe("true lists archived channels.").optional(),
+});
+
+export const createChannelToolSchema = z
+  .strictObject({
+    name: channelFields.name,
+    title: channelFields.title.optional(),
+    instructions: channelFields.instructions.optional(),
+    memberAgentIds: agentIds.min(1).describe("Member ids from list_agents."),
+    leadAgentId: agentId.describe("Routing lead (default: first member).").optional(),
+    isolated: channelFields.isolated.optional(),
+    icon: channelFields.icon.describe(ICON_TEXT).optional(),
+    imagePath: channelFields.imagePath.describe(IMAGE_TEXT).optional(),
+  })
+  .refine((args) => args.icon === undefined || args.imagePath === undefined, "Use icon or imagePath, not both.");
+
+export const updateChannelToolSchema = z
+  .strictObject({
+    channelId: z.string().trim().min(1).max(INPUT_LIMITS.identifier).describe("Id from list_channels."),
+    name: channelFields.name.optional(),
+    title: channelFields.title.optional(),
+    instructions: channelFields.instructions.optional(),
+    addMemberAgentIds: agentIds.optional(),
+    removeMemberAgentIds: agentIds.describe("Stops their open tasks.").optional(),
+    leadAgentId: agentId.nullable().describe("Lead member id, or null.").optional(),
+    isolated: channelFields.isolated.optional(),
+    icon: channelFields.icon.nullable().describe(`${ICON_TEXT} null clears.`).optional(),
+    imagePath: channelFields.imagePath.nullable().describe(`${IMAGE_TEXT} null clears.`).optional(),
+    archived: z.boolean().describe("true archives (fails if running); false restores.").optional(),
+  })
+  .refine(
+    (args) => args.icon === undefined || args.icon === null || args.imagePath === undefined,
+    "Use icon or imagePath, not both.",
+  )
+  .refine(
+    ({ channelId: _channelId, ...change }) => Object.values(change).some((value) => value !== undefined),
+    "At least one channel change is required.",
+  );
+
+const CREATE_CHANNEL_FIELDS = Object.keys(createChannelToolSchema.shape);
+const UPDATE_CHANNEL_FIELDS = Object.keys(updateChannelToolSchema.shape);
+const ICON_FIELDS = Object.keys(channelFields.icon.shape);
+
+export function channelAgentToolErrorMessage(tool: string, error: unknown): string {
+  return profileToolErrorMessage(error, (path) => {
+    if (path.length === 0) {
+      const fields = tool === "create_channel" ? CREATE_CHANNEL_FIELDS : UPDATE_CHANNEL_FIELDS;
+      return `Remove the fields that ${tool} does not take. It takes: ${fields.join(", ")}.`;
+    }
+    if (path.length === 1 && path[0] === "icon")
+      return `Remove the fields that icon does not take. It takes: ${ICON_FIELDS.join(", ")}.`;
+    return `Remove the fields that ${path.map(String).join(".")} does not take.`;
+  });
+}
+
+type CreateChannelArgs = z.infer<typeof createChannelToolSchema>;
+type UpdateChannelArgs = z.infer<typeof updateChannelToolSchema>;
+
+const UNKNOWN_CHANNEL = "No channel has that channelId. Call openbot.list_channels.";
+const OWN_CHANNEL_IN_TASK =
+  "update_channel does not change the channel of your current task. For this channel, use channel_add_member, channel_remove_member and channel_set_instructions.";
+
+function requireAvailable(agents: readonly AgentSummary[], id: string): AgentSummary {
+  const agent = agents.find((candidate) => candidate.id === id);
+  if (!agent) throw new Error(unknownAgentMessage(id, agents));
+  return agent;
+}
+
+function channelIcon(icon: ChannelDraft["icon"]): Pick<ChannelDraft, "icon"> {
+  return icon === undefined ? {} : { icon };
+}
+
+function createdChannelDraft(args: CreateChannelArgs, agents: readonly AgentSummary[]): ChannelDraft {
+  for (const id of args.memberAgentIds) requireAvailable(agents, id);
+  const leadAgentId = args.leadAgentId ?? args.memberAgentIds[0] ?? null;
+  if (leadAgentId !== null && !args.memberAgentIds.includes(leadAgentId))
+    throw new Error("leadAgentId must be one of memberAgentIds.");
+  return {
+    name: args.name,
+    title: args.title ?? "",
+    instructions: args.instructions ?? "",
+    members: args.memberAgentIds.map((id) => ({ agentId: id })),
+    leadAgentId,
+    ...(args.isolated === undefined ? {} : { isolated: args.isolated }),
+    ...channelIcon(args.icon),
+  };
+}
+
+function updatedChannelDraft(
+  stored: Channel | null,
+  args: UpdateChannelArgs,
+  agents: readonly AgentSummary[],
+): ChannelDraft {
+  if (!stored) throw new Error(UNKNOWN_CHANNEL);
+  const removed = new Set(args.removeMemberAgentIds ?? []);
+  const kept = stored.members.filter((member) => !removed.has(member.agentId));
+  const added = (args.addMemberAgentIds ?? [])
+    .filter((id) => !removed.has(id) && !kept.some((member) => member.agentId === id))
+    .map((id) => ({ agentId: requireAvailable(agents, id).id }));
+  const members = [...kept, ...added];
+  if (members.length > INPUT_LIMITS.hostAgents)
+    throw new Error(`A channel has at most ${INPUT_LIMITS.hostAgents} members.`);
+  const leadAgentId =
+    args.leadAgentId !== undefined
+      ? args.leadAgentId
+      : stored.leadAgentId !== null && removed.has(stored.leadAgentId)
+        ? null
+        : stored.leadAgentId;
+  if (leadAgentId !== null && !members.some((member) => member.agentId === leadAgentId))
+    throw new Error("leadAgentId must be a member of the channel after this change.");
+  return {
+    name: args.name ?? stored.name,
+    title: args.title ?? stored.title,
+    instructions: args.instructions ?? stored.instructions,
+    members,
+    leadAgentId,
+    ...(args.isolated === undefined ? {} : { isolated: args.isolated }),
+    ...channelIcon(args.icon),
+  };
+}
+
+function createdChannelId(params: { threadId: string; turnId: string; callId: string }): string {
+  const hex = createHash("sha256")
+    .update(`create_channel:${toolCallIdempotencyKey(params)}`)
+    .digest("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-8${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+function channelResult(channel: Channel, agents: readonly AgentSummary[]) {
+  const name = (id: string) => agents.find((agent) => agent.id === id)?.name ?? id;
+  return {
+    id: channel.id,
+    name: channel.name,
+    title: channel.title,
+    instructions: channel.instructions,
+    members: channel.members.map((member) => ({ agentId: member.agentId, name: name(member.agentId) })),
+    leadAgentId: channel.leadAgentId,
+    isolated: channel.isolated === true,
+    icon: channel.icon ?? null,
+    hasImage: Boolean(channel.imageUrl),
+    archived: channel.archived,
+  };
+}
+
+export interface ChannelAgentToolDependencies {
+  channels: ChannelService;
+  listAgents(): AgentSummary[];
+  decodeAvatar: AvatarImageDecoder | null;
+  taskChannelId?: string | null;
+}
+
+export const handleChannelAgentTool = Effect.fn("ChannelAgentTool.handle")(function* (
+  params: DynamicToolCallParams,
+  senderAgentId: string,
+  dependencies: ChannelAgentToolDependencies,
+) {
+  const { channels, listAgents, decodeAvatar, taskChannelId } = dependencies;
+  const agents = listAgents();
+  const sender = agents.find((agent) => agent.id === senderAgentId);
+  if (!sender) throw new Error("The calling agent no longer exists.");
+  const operationId = toolCallIdempotencyKey(params);
+  const picture = (path: string | null | undefined) =>
+    path === undefined || path === null
+      ? Effect.succeed(path)
+      : loadAvatarFile(path, sender.workspacePath, decodeAvatar).pipe(toToolOperationFailed);
+  const removeImage = (channel: Channel) =>
+    channel.imageUrl ? channels.setImage(channel.id, null) : Effect.succeed(channel);
+
+  if (params.tool === "create_channel") {
+    const args = createChannelToolSchema.parse(params.arguments, { reportInput: true });
+    const image = yield* picture(args.imagePath);
+    const channelId = createdChannelId(params);
+    let channel = yield* channels.agentSave({ channelId, operationId, agentId: senderAgentId, create: true }, () =>
+      createdChannelDraft(args, listAgents()),
+    );
+    if (image)
+      channel = yield* channels.setImage(channelId, image).pipe(
+        Effect.mapError(
+          () =>
+            new ToolOperationFailed({
+              cause: new Error(
+                `Channel ${channelId} was created, but its picture was not saved. To try again, call openbot.update_channel with that channelId and imagePath.`,
+              ),
+            }),
+        ),
+      );
+    return openBotToolResult({ status: "created", channel: channelResult(channel, agents) });
+  }
+
+  const args = updateChannelToolSchema.parse(params.arguments, { reportInput: true });
+  const { channelId, archived, imagePath, ...draftChange } = args;
+  if (channelId === taskChannelId) throw new Error(OWN_CHANNEL_IN_TASK);
+  const image = yield* picture(imagePath);
+  if (!channels.store.exists(channelId))
+    throw new Error(
+      nearChannelMessage(channelId, [...channels.handoffTargets(), ...channels.handoffTargets(true)]) ??
+        UNKNOWN_CHANNEL,
+    );
+  const actor = channels.agentActor(senderAgentId);
+  const changesDraft = Object.values(draftChange).some((value) => value !== undefined);
+  const stored = channels.store.get(channelId);
+  if (archived === true && !stored.archived && channels.store.tasks(channelId).some((task) => task.state === "running"))
+    throw new Error(sourceText("error.backend.channelArchiveRunning"));
+  if (archived === false && stored.archived) {
+    if (changesDraft) updatedChannelDraft(stored, args, agents);
+    yield* channels.command({ type: "restore", operationId: `${operationId}:restore`, channelId }, actor);
+  }
+  let channel = changesDraft
+    ? yield* channels.agentSave({ channelId, operationId, agentId: senderAgentId, create: false }, (stored) =>
+        updatedChannelDraft(stored, args, listAgents()),
+      )
+    : channels.store.get(channelId);
+  if (image) channel = yield* channels.setImage(channelId, image);
+  else if (image === null || (args.icon !== undefined && args.icon !== null)) channel = yield* removeImage(channel);
+  if (archived === true && !channel.archived)
+    channel = yield* channels.command({ type: "archive", operationId: `${operationId}:archive`, channelId }, actor);
+  return openBotToolResult({ status: "updated", channel: channelResult(channel, agents) });
+});
+
+const CHAT_REFUSALS = {
+  member:
+    "A server member who is not an owner or admin sent this request. Only an owner or admin can ask an agent to create or change a channel. Do not retry: tell the user to ask an owner or admin of the server to send the request in your main chat.",
+  agent_thread:
+    "You started this thread, so a message in it cannot create or change a channel. Do not retry here: tell the user to send the request in your main chat.",
+  outside_chat:
+    "A message in a chat app cannot create or change a channel. Do not retry here: tell the user to send the request in your own OpenBot chat.",
+  not_person:
+    "Only a person's message, in your OpenBot chat or a thread they opened, can create or change a channel. This turn did not start from a person's message alone. Do not retry in this turn: tell the user to send the request there as a new message.",
+} as const;
+
+const TASK_REFUSALS = {
+  member:
+    "A server member who is not an owner or admin wrote a part of the request of this channel task. Only an owner or admin can ask an agent to create or change a channel. Do not retry: tell the user to ask an owner or admin of the server to send the request in your main chat.",
+  not_person:
+    "In a channel task, create_channel and update_channel work only when a person made the request that started the task. This task started from a routine run, an agent or a member reply. Do not retry: tell the user to send the request in your own chat.",
+} as const;
+
+export function channelChatRefusal(requester: keyof typeof CHAT_REFUSALS): string {
+  return CHAT_REFUSALS[requester];
+}
+
+export function channelTaskRefusal(requester: keyof typeof TASK_REFUSALS): string {
+  return TASK_REFUSALS[requester];
+}

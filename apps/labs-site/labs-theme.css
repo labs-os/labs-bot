@@ -1,0 +1,87 @@
+:root,
+:root[data-openbot-color-scheme="dark"],
+[data-openbot-color-scheme="dark"] {
+  --openbot-bg-canvas: #07101f !important;
+  --openbot-bg-canvas-clear: #07101f00 !important;
+  --openbot-bg-frame: #081324 !important;
+  --openbot-bg-sidebar: #0a1428 !important;
+  --openbot-bg-native-canvas: #07101f !important;
+  --openbot-bg-native-sidebar: #0a1428 !important;
+  --openbot-bg-surface: #0f1a2e !important;
+  --openbot-bg-surface-raised: #13213a !important;
+  --openbot-bg-grouped: #0f1a2e !important;
+  --openbot-bg-control: #13213a !important;
+  --openbot-bg-control-hover: #1a2c4a !important;
+  --openbot-bg-control-active: #22385e !important;
+  --openbot-bg-sheet: #0f1a2e !important;
+  --openbot-bg-sheet-inset: #0b1629 !important;
+  --openbot-bg-glass: #0f1a2ee6 !important;
+  --openbot-bg-chrome-glass: #0a1428f5 !important;
+  --openbot-bg-overlay: #07101fee !important;
+  --openbot-text-primary: #f4f7fc !important;
+  --openbot-text-muted: #9aa7bf !important;
+  --openbot-accent: #6ea0ff !important;
+  --openbot-accent-hover: #8bb4ff !important;
+  --openbot-accent-text: #9cc2ff !important;
+  --openbot-accent-soft: #6ea0ff24 !important;
+  --openbot-accent-strong: #6ea0ff42 !important;
+  --openbot-action: #eaf2ff !important;
+  --openbot-action-foreground: #07101f !important;
+  --openbot-logo-production: #6ea0ff !important;
+  --openbot-logo-production-eye: #07101f !important;
+  --openbot-beam-blue: #6ea0ff !important;
+  --openbot-beam-teal: #2fe3b4 !important;
+  --openbot-beam-pink: #b18cff !important;
+}
+
+html,
+body {
+  background: #07101f !important;
+}
+
+body {
+  color: #f4f7fc !important;
+}
+
+.landing-page {
+  background:
+    radial-gradient(900px 560px at 80% -10%, rgba(86, 131, 255, 0.24), transparent 62%),
+    radial-gradient(760px 520px at 6% 22%, rgba(47, 227, 180, 0.12), transparent 60%),
+    #07101f !important;
+}
+
+.landing-header {
+  background: rgba(7, 16, 31, 0.76) !important;
+  border-bottom-color: rgba(255, 255, 255, 0.08) !important;
+}
+
+.app-logo {
+  background: url("/assets/labs-mark.svg") center / contain no-repeat !important;
+  border-radius: 0 !important;
+}
+
+.app-logo > * {
+  visibility: hidden !important;
+}
+
+.landing-title-brand .app-logo {
+  filter: drop-shadow(0 10px 30px rgba(86, 131, 255, 0.35));
+}
+
+.landing-page a:focus-visible,
+.landing-page button:focus-visible,
+.landing-page [tabindex]:focus-visible {
+  outline: 2px solid #7fe9ff !important;
+  outline-offset: 3px !important;
+}
+
+.site-footer,
+.landing-footer {
+  background: #060c17 !important;
+  border-top-color: rgba(255, 255, 255, 0.08) !important;
+}
+
+.landing-hero::before,
+.landing-page::before {
+  opacity: 0.55;
+}

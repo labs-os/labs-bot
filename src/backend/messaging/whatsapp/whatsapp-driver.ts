@@ -1,0 +1,883 @@
+import { chmod, copyFile, stat } from "node:fs/promises";
+import { extname } from "node:path";
+import { MESSAGING_LIMITS, parseWhatsAppPhoneNumber } from "@openbot/contracts/ipc";
+import { cutText } from "@openbot/contracts/ipc-bounded-values";
+import { sourceText } from "@openbot/i18n/source";
+import { sourceTranslateFor } from "@openbot/i18n/source-languages";
+import { WhatsAppStoreUnreadable } from "@openbot/whatsapp/auth-store";
+import {
+  type AnyMessageContent,
+  type GroupMetadata,
+  isJidGroup,
+  isLidUser,
+  jidNormalizedUser,
+  type MiscMessageGenerationOptions,
+  type WAMessage,
+  type WAMessageKey,
+} from "@openbot/whatsapp/baileys";
+import { Effect, Result } from "effect";
+import { readImageHeaderSize } from "../../image-header-size";
+import type { AuthoredEntry } from "../messaging-history-store";
+import type { MessagingAnswerFile } from "../messaging-threads";
+import {
+  type ConnectionIdentity,
+  type ContextEntry,
+  type HistoryFilter,
+  type InboundFile,
+  type MessageBody,
+  type MessageTarget,
+  type MessagingAdapter,
+  MessagingAdapterError,
+  MessagingConnectionError,
+  type MessagingDriver,
+  type MessagingPlace,
+  type MessagingPlaces,
+  OPENBOT_AUTHOR_NAME,
+  type RecentMessages,
+  type SkippedUpload,
+  type StatusReaction,
+  WhatsAppAnswerPartlySent,
+  WhatsAppFailureSend,
+  WhatsAppMissedTags,
+  WhatsAppNoDeviceList,
+  WhatsAppPostNotSent,
+  WhatsAppPostUnconfirmed,
+  WhatsAppPostWaitsForConnection,
+  WhatsAppRefusedError,
+  WhatsAppSentIds,
+} from "../messaging-types";
+import type { VoiceWaveformReader } from "../voice-notes";
+import { WhatsAppArchive } from "./whatsapp-archive";
+import {
+  userJid,
+  WHATSAPP_DIRECT_THREAD,
+  type WhatsAppIdentity,
+  whatsAppQuoteId,
+  whatsAppThreadKey,
+} from "./whatsapp-events";
+import { downloadWhatsAppMedia, playsAsVoiceMessage, recordingWaveform } from "./whatsapp-media";
+import { whatsAppApprovalMenu } from "./whatsapp-menu";
+import { WHATSAPP_TEXT_LIMIT, whatsAppChunks, whatsAppText } from "./whatsapp-render";
+import type { WhatsAppConnectionHandle, WhatsAppRuntime } from "./whatsapp-runtime";
+import {
+  allowsContact,
+  answersEveryMessage,
+  isReadOnlyChat,
+  lacksCountryCode,
+  whatsAppNumberForms,
+} from "./whatsapp-senders";
+import type { WhatsAppSocket } from "./whatsapp-session";
+import { WhatsAppTransport } from "./whatsapp-transport";
+
+const WHATSAPP_FILE_BYTES_LIMIT = 64 * 1024 * 1024;
+const WHATSAPP_CAPTION_LIMIT = 1_024;
+const WHATSAPP_POST_STOPS = new Set([
+  "place_unknown",
+  "place_not_allowed",
+  "place_read_only",
+  "no_account",
+  "not_linked",
+  "not_connected",
+  "not_confirmed",
+  "no_device_list",
+]);
+const EDIT_WINDOW_MS = 14 * 60_000;
+const PLACE_NAME_TIMEOUT_MS = 5_000;
+const ACCOUNT_CHECK_TIMEOUT_MS = 5_000;
+const MENTION_LOOKUP_TIMEOUT_MS = 5_000;
+const MENTION_TOKENS = /```[\s\S]*?(?:```|$)|`[^`\n]+`|(?<![A-Za-z0-9@])@(\+?[0-9]{5,20})(?![A-Za-z0-9])/gu;
+const SAVED_HISTORY_NOTE =
+  "WhatsApp sends no older messages to OpenBot. OpenBot has only the messages that it received after the number was linked and the chat was allowed, for 90 days, also those that the user sent from the phone or another linked device. An outgoing message is from this number: the user, or OpenBot. Fewer messages here does not mean that the connection has a problem: tell the user what OpenBot can read.";
+const EVERY_MESSAGE_NOTE =
+  "In a group with everyMessage, each message reaches the agent, also without a mention. The agent answers requests. Greetings, thanks and chat between people get no answer and no reaction: this is not a fault. When the user asks why such a message got no answer, say this, and that a message that mentions the number always asks for an answer.";
+
+const REACTIONS: Record<StatusReaction, string> = {
+  received: "👀",
+  done: "✅",
+  failed: "❌",
+  stopped: "🫡",
+};
+
+const IMAGE_TYPES: Record<string, string> = {
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".png": "image/png",
+  ".webp": "image/webp",
+};
+
+const DOCUMENT_TYPES: Record<string, string> = {
+  ".htm": "text/html",
+  ".html": "text/html",
+};
+
+function voiceMessage(path: string): AnyMessageContent {
+  return { audio: { url: path }, ptt: true, mimetype: "audio/ogg; codecs=opus" };
+}
+
+function withWaveform(content: AnyMessageContent, waveform: Uint8Array): AnyMessageContent {
+  const voice = { ...content, waveform };
+  return voice;
+}
+
+export interface WhatsAppCredentials {
+  storeId: string;
+  storeKey: Uint8Array;
+  ownNumber: boolean;
+  workingMessage: boolean;
+  statusReactions: boolean;
+}
+
+export function whatsAppCredentials(values: Record<string, string>): WhatsAppCredentials {
+  return {
+    storeId: values.storeId ?? "",
+    storeKey: Buffer.from(values.whatsappStoreKey ?? "", "base64"),
+    ownNumber: values.ownNumber !== "0",
+    workingMessage: values.workingMessage !== "0",
+    statusReactions: values.statusReactions !== "0",
+  };
+}
+
+export function whatsAppIdentity(handle: WhatsAppConnectionHandle): WhatsAppIdentity | null {
+  const me = handle.store.creds.me;
+  const number = me?.id ? userPart(me.id) : null;
+  if (!number) return null;
+  return { number, lid: me?.lid ? `${userPart(me.lid)}@lid` : null, name: me?.name?.trim() || null };
+}
+
+function withDirection(
+  messages: readonly AuthoredEntry[],
+  platformChannelId: string,
+  ownNumber: string | null,
+): ContextEntry[] {
+  const ownChat = ownNumber === null || platformChannelId === userJid(ownNumber);
+  return messages.map(({ authorId, ...message }) =>
+    ownChat || !authorId ? message : { ...message, direction: authorId === ownNumber ? "outgoing" : "incoming" },
+  );
+}
+
+function maskedNumber(number: string): string {
+  return number.length <= 4 ? number : `+${"•".repeat(Math.max(0, number.length - 4))}${number.slice(-4)}`;
+}
+
+export function whatsAppWorkspaceName(profileName: string | undefined, number: string): string {
+  const masked = maskedNumber(number);
+  const trimmed = profileName?.trim();
+  const name = trimmed ? cutText(trimmed, Math.max(0, MESSAGING_LIMITS.name - masked.length - 3)).trim() : "";
+  return name ? `${name} (${masked})` : cutText(masked, MESSAGING_LIMITS.name);
+}
+
+class WhatsAppAdapter implements MessagingAdapter {
+  readonly platform = "whatsapp" as const;
+  readonly searchesHistory = true;
+  readonly #runtime: WhatsAppRuntime;
+  readonly #credentials: WhatsAppCredentials;
+  readonly #waveform: VoiceWaveformReader | undefined;
+  #opened: WhatsAppConnectionHandle | null = null;
+  readonly #sentAt = new Map<string, number>();
+  #accounts: { socket: WhatsAppSocket; numbers: Map<string, string> } | null = null;
+
+  constructor(runtime: WhatsAppRuntime, credentials: WhatsAppCredentials, waveform?: VoiceWaveformReader) {
+    this.#runtime = runtime;
+    this.#credentials = credentials;
+    this.#waveform = waveform;
+  }
+
+  get #handle(): WhatsAppConnectionHandle {
+    this.#opened ??= this.#runtime.open(this.#credentials.storeId, this.#credentials.storeKey);
+    return this.#opened;
+  }
+
+  identify(): Effect.Effect<ConnectionIdentity, MessagingAdapterError> {
+    return Effect.suspend(() => {
+      const opened = Result.try({
+        try: () => this.#handle,
+        catch: (cause) => cause,
+      });
+      if (Result.isFailure(opened))
+        return Effect.fail(
+          new MessagingAdapterError({
+            cause:
+              opened.failure instanceof WhatsAppStoreUnreadable
+                ? new MessagingConnectionError("invalid_token")
+                : opened.failure,
+          }),
+        );
+      const identity = whatsAppIdentity(this.#handle);
+      if (!identity)
+        return Effect.fail(new MessagingAdapterError({ cause: new MessagingConnectionError("invalid_token") }));
+      return Effect.succeed({
+        workspaceId: identity.number,
+        workspaceName: whatsAppWorkspaceName(this.#handle.store.creds.me?.name, identity.number),
+        botUserId: identity.number,
+        appId: "whatsapp",
+        missingScopes: [],
+      });
+    });
+  }
+
+  readonly post = Effect.fnUntraced(function* (this: WhatsAppAdapter, target: MessageTarget, body: MessageBody) {
+    yield* this.#checkPlace(target.platformChannelId);
+    const failureNotice = yield* WhatsAppFailureSend;
+    const { text, ...mentions } = failureNotice
+      ? { text: body.text }
+      : yield* this.#mentions(target.platformChannelId, body.text);
+    const sent = yield* this.#send(
+      target,
+      failureNotice ? { text, linkPreview: null } : { text: this.#statusText({ ...body, text }), ...mentions },
+    );
+    if (body.buttons?.length)
+      this.#handle.chats.rememberMenu(sent, {
+        chatJid: target.platformChannelId,
+        threadKey: whatsAppThreadKey(target),
+        buttons: body.buttons,
+      });
+    return sent;
+  });
+
+  readonly edit = Effect.fnUntraced(function* (
+    this: WhatsAppAdapter,
+    target: MessageTarget,
+    messageId: string,
+    body: MessageBody,
+  ) {
+    if (!body.buttons?.length) this.#handle.chats.forgetMenu(messageId);
+    const sentAt = this.#sentAt.get(messageId);
+    if (sentAt === undefined || Date.now() - sentAt > EDIT_WINDOW_MS) return yield* this.post(target, body);
+    const failureNotice = yield* WhatsAppFailureSend;
+    const text = failureNotice ? body.text : this.#statusText(body);
+    yield* this.#session().send(target.platformChannelId, {
+      text,
+      ...(failureNotice ? { linkPreview: null } : {}),
+      edit: this.#ownKey(target, messageId),
+    });
+    this.#editedText(messageId, text);
+    return messageId;
+  });
+
+  readonly remove = Effect.fnUntraced(function* (this: WhatsAppAdapter, target: MessageTarget, messageId: string) {
+    yield* this.#session().send(target.platformChannelId, { delete: this.#ownKey(target, messageId) });
+    this.#handle.chats.forgetMenu(messageId);
+    this.#sentAt.delete(messageId);
+  });
+
+  postPrivate(target: MessageTarget, _userId: string, text: string): Effect.Effect<void, MessagingAdapterError> {
+    return this.post(target, { text }).pipe(Effect.asVoid);
+  }
+
+  readonly react = Effect.fnUntraced(function* (
+    this: WhatsAppAdapter,
+    target: MessageTarget,
+    messageId: string,
+    reaction: StatusReaction,
+    on: boolean,
+  ) {
+    const facts = this.#handle.chats.keyOf(messageId);
+    const post = !facts && isJidGroup(target.platformChannelId) ? this.#handle.store.getPost(messageId) : null;
+    const saved = post?.chatJid === target.platformChannelId ? post : null;
+    const participant = facts?.participant ?? saved?.participant;
+    const key: WAMessageKey = {
+      remoteJid: target.platformChannelId,
+      id: messageId,
+      fromMe: facts?.fromMe ?? saved?.fromMe ?? false,
+      ...(participant ? { participant } : {}),
+    };
+    yield* this.#session().send(target.platformChannelId, { react: { text: on ? REACTIONS[reaction] : "", key } });
+  });
+
+  readonly postAnswer = Effect.fnUntraced(function* (
+    this: WhatsAppAdapter,
+    target: MessageTarget,
+    markdown: string,
+    replaceMessageId: string | null,
+  ) {
+    yield* this.#checkPlace(target.platformChannelId);
+    const [first = "", ...rest] = whatsAppChunks(markdown);
+    const firstMentions = yield* this.#mentions(target.platformChannelId, first);
+    let firstId: string | null = null;
+    const sentAt = replaceMessageId ? this.#sentAt.get(replaceMessageId) : undefined;
+    if (replaceMessageId && !firstMentions.mentions && sentAt !== undefined && Date.now() - sentAt <= EDIT_WINDOW_MS) {
+      const edited = yield* Effect.result(
+        this.#session().send(target.platformChannelId, {
+          text: firstMentions.text,
+          edit: this.#ownKey(target, replaceMessageId),
+        }),
+      );
+      if (Result.isSuccess(edited)) {
+        firstId = replaceMessageId;
+        this.#editedText(replaceMessageId, firstMentions.text);
+      } else if (edited.failure.cause instanceof WhatsAppNoDeviceList) return yield* Effect.fail(edited.failure);
+    }
+    let unconfirmed: MessagingAdapterError | null = null;
+    const keepUnconfirmed = Effect.catch((failure: MessagingAdapterError) => {
+      const messageId = unconfirmedMessageId(failure);
+      if (messageId === null) return Effect.fail(failure);
+      unconfirmed ??= failure;
+      return Effect.succeed(messageId);
+    });
+    if (firstId === null) {
+      firstId = yield* this.#send(target, firstMentions).pipe(keepUnconfirmed);
+      if (replaceMessageId) yield* this.remove(target, replaceMessageId).pipe(Effect.catch(() => Effect.void));
+    }
+    for (const chunk of rest)
+      yield* this.#send(target, yield* this.#mentions(target.platformChannelId, chunk)).pipe(
+        keepUnconfirmed,
+        Effect.mapError((failure) =>
+          replaceMessageId || failure.cause instanceof WhatsAppNoDeviceList
+            ? new MessagingAdapterError({ cause: new WhatsAppAnswerPartlySent(failure.cause) })
+            : failure,
+        ),
+      );
+    if (unconfirmed) {
+      this.rememberPost(target, firstId, markdown);
+      return yield* Effect.fail(unconfirmed);
+    }
+    return firstId;
+  });
+
+  fileBytesLimit(): number {
+    return WHATSAPP_FILE_BYTES_LIMIT;
+  }
+
+  readonly upload = Effect.fnUntraced(function* (
+    this: WhatsAppAdapter,
+    target: MessageTarget,
+    files: MessagingAnswerFile[],
+  ) {
+    yield* this.#checkPlace(target.platformChannelId);
+    const skipped: string[] = [];
+    const skipReasons: SkippedUpload[] = [];
+    const failures: MessagingAdapterError[] = [];
+    let firstId: string | null = null;
+    for (const file of files) {
+      const sent = yield* Effect.result(
+        Effect.gen({ self: this }, function* () {
+          const content = yield* this.#fileContent(file);
+          if (!content) return false;
+          const waveform =
+            this.#waveform && "audio" in content ? yield* recordingWaveform(file.path, this.#waveform) : null;
+          const messageId = yield* this.#send(target, waveform ? withWaveform(content, waveform) : content);
+          if (messageId) firstId ??= messageId;
+          return true;
+        }),
+      );
+      if (Result.isFailure(sent) || !sent.success) skipped.push(file.name);
+      if (Result.isFailure(sent)) failures.push(sent.failure);
+      if (Result.isFailure(sent) && sent.failure.cause instanceof WhatsAppNoDeviceList)
+        skipReasons.push({ name: file.name, skip: { reason: "no_device_list" } });
+    }
+    return { skipped, firstId, skipReasons, failures };
+  });
+
+  readonly postFileWithText = Effect.fnUntraced(function* (
+    this: WhatsAppAdapter,
+    target: MessageTarget,
+    markdown: string,
+    file: MessagingAnswerFile,
+  ) {
+    const chunks = whatsAppChunks(markdown);
+    const caption = chunks.length === 1 ? (chunks[0] ?? "") : "";
+    if (!caption || caption.length > WHATSAPP_CAPTION_LIMIT) return null;
+    const content = yield* this.#fileContent(file).pipe(Effect.catch(() => Effect.succeed(null)));
+    const takesCaption = content !== null && !("audio" in content);
+    if (!takesCaption) return null;
+    yield* this.#checkPlace(target.platformChannelId);
+    const { text, ...mentions } = yield* this.#mentions(target.platformChannelId, caption);
+    return yield* this.#send(target, { ...content, caption: text, ...mentions }).pipe(
+      Effect.catch((failure) => {
+        const cause = failure.cause;
+        const stops =
+          cause instanceof WhatsAppRefusedError || (cause instanceof Error && WHATSAPP_POST_STOPS.has(cause.message));
+        return stops ? Effect.fail(failure) : Effect.succeed(null);
+      }),
+    );
+  });
+
+  readonly #fileContent = Effect.fnUntraced(function* (this: WhatsAppAdapter, file: MessagingAnswerFile) {
+    const size = yield* Effect.tryPromise({
+      try: () => stat(file.path).then((info) => info.size),
+      catch: (cause) => new MessagingAdapterError({ cause }),
+    });
+    if (size === 0 || size > WHATSAPP_FILE_BYTES_LIMIT) return null;
+    if (yield* playsAsVoiceMessage(file)) return voiceMessage(file.path);
+    const image = IMAGE_TYPES[extname(file.name).toLowerCase()];
+    const dimensions = image ? yield* readImageHeaderSize(file.path).pipe(Effect.orElseSucceed(() => null)) : null;
+    const content: AnyMessageContent = image
+      ? { image: { url: file.path }, mimetype: image, ...dimensions }
+      : {
+          document: { url: file.path },
+          fileName: file.name.slice(0, 255) || "file",
+          mimetype: DOCUMENT_TYPES[extname(file.name).toLowerCase()] ?? file.mimeType,
+        };
+    return content;
+  });
+
+  history(
+    platformChannelId: string,
+    threadKey: string,
+    afterId: string | null,
+    beforeId: string,
+  ): Effect.Effect<ContextEntry[], MessagingAdapterError> {
+    return Effect.try({
+      try: () => this.#handle.chats.history(platformChannelId, threadKey, afterId, beforeId),
+      catch: (cause) => new MessagingAdapterError({ cause }),
+    });
+  }
+
+  recent(
+    platformChannelId: string,
+    threadKey: string | null,
+    limit: number,
+    filter?: HistoryFilter,
+  ): Effect.Effect<RecentMessages, MessagingAdapterError> {
+    return Effect.try({
+      try: () => {
+        const ownNumber = whatsAppIdentity(this.#handle)?.number ?? null;
+        const chats = chatForms(platformChannelId, ownNumber);
+        const saved = chats.flatMap((chat) => this.#handle.chats.recent(chat, threadKey, limit, filter));
+        const messages = withDirection(
+          chats.length > 1 ? newestEntries(saved, limit) : saved,
+          platformChannelId,
+          ownNumber,
+        );
+        const oneOfManyThreads = threadKey !== null && isJidGroup(platformChannelId);
+        return messages.length < limit && !oneOfManyThreads ? { messages, note: SAVED_HISTORY_NOTE } : { messages };
+      },
+      catch: (cause) => new MessagingAdapterError({ cause }),
+    });
+  }
+
+  readonly download = Effect.fnUntraced(function* (
+    this: WhatsAppAdapter,
+    file: InboundFile,
+    destination: string,
+    maxBytes: number,
+  ) {
+    if (file.size > maxBytes) return yield* new MessagingAdapterError({ cause: new Error("file_too_large") });
+    const chats = this.#handle.chats;
+    const saved = yield* Effect.promise(() => chats.savedFile(file));
+    if (saved) {
+      const copied = yield* Effect.tryPromise(() => copySaved(saved, destination, maxBytes)).pipe(
+        Effect.orElseSucceed(() => false),
+      );
+      if (copied) return;
+    }
+    const message = this.#handle.chats.media(file.url);
+    if (!message) return yield* new MessagingAdapterError({ cause: new Error("file_unavailable") });
+    const session = this.#handle.session;
+    yield* Effect.tryPromise({
+      try: (signal) => downloadWhatsAppMedia(session, message, destination, maxBytes, signal),
+      catch: (cause) => new MessagingAdapterError({ cause }),
+    });
+  });
+
+  authorName(userId: string): Effect.Effect<string, MessagingAdapterError> {
+    return Effect.sync(() => this.#handle.chats.name(userId) ?? maskedNumber(userId));
+  }
+
+  placeName(platformChannelId: string): Effect.Effect<string, MessagingAdapterError> {
+    return Effect.gen({ self: this }, function* () {
+      if (!isJidGroup(platformChannelId)) {
+        const user = userPart(platformChannelId);
+        return (user && this.#handle.chats.name(user)) ?? maskedNumber(user ?? platformChannelId);
+      }
+      const known = this.#handle.chats.groupName(platformChannelId);
+      if (known) return known;
+      const metadata = yield* this.#handle.session.groupMetadata(platformChannelId).pipe(
+        Effect.timeoutOrElse({ duration: PLACE_NAME_TIMEOUT_MS, orElse: () => Effect.succeed(null) }),
+        Effect.orElseSucceed(() => null),
+      );
+      this.#handle.chats.rememberGroup(platformChannelId, metadata?.subject);
+      return this.#handle.chats.groupName(platformChannelId) ?? "WhatsApp group";
+    });
+  }
+
+  places(): Effect.Effect<MessagingPlaces, MessagingAdapterError> {
+    return Effect.gen({ self: this }, function* () {
+      const identity = whatsAppIdentity(this.#handle);
+      if (!identity) return { places: [] };
+      const rules = this.#runtime.policy.rules(identity.number);
+      const places: MessagingPlace[] = [
+        { id: userJid(identity.number), name: sourceText("status.messaging.whatsappOwnChat"), kind: "chat" },
+      ];
+      for (const [contact, savedName] of rules.contacts)
+        places.push({
+          id: userJid(contact),
+          name: savedName || (this.#handle.chats.name(contact) ?? maskedNumber(contact)),
+          kind: "chat",
+          ...(rules.readOnly.has(contact) ? { readOnly: true as const } : {}),
+        });
+      for (const group of rules.groups)
+        places.push({
+          id: group,
+          name: yield* this.placeName(group),
+          kind: "channel",
+          ...(rules.readOnly.has(group) ? { readOnly: true as const } : {}),
+          ...(answersEveryMessage(rules, group) ? { everyMessage: true as const } : {}),
+        });
+      return places.some((place) => place.everyMessage) ? { places, note: EVERY_MESSAGE_NOTE } : { places };
+    });
+  }
+
+  placeId(placeId: string): string {
+    const [user = "", domain] = placeId.split("@");
+    if (domain !== undefined && domain !== "s.whatsapp.net") return placeId;
+    const number = parseWhatsAppPhoneNumber(user.split(":")[0]);
+    const identity = whatsAppIdentity(this.#handle);
+    if (!number || !identity) return placeId;
+    const rules = this.#runtime.policy.rules(identity.number);
+    const saved = whatsAppNumberForms(number).find((form) => form === identity.number || rules.contacts.has(form));
+    return saved ? userJid(saved) : placeId;
+  }
+
+  postPlaceId(placeId: string): Effect.Effect<string> {
+    const place = this.placeId(placeId);
+    const identity = whatsAppIdentity(this.#handle);
+    const number = userPart(place);
+    if (!identity || !number || chatForms(place, identity.number).length === 1) return Effect.succeed(place);
+    if (!allowsContact(this.#runtime.policy.rules(identity.number), number)) return Effect.succeed(place);
+    return this.#accountNumber(number).pipe(Effect.map((account) => userJid(account ?? number)));
+  }
+
+  directChat(target: MessageTarget): { userId: string; threadKey: string } | null {
+    if (isJidGroup(target.platformChannelId)) return null;
+    const userId = userPart(target.platformChannelId);
+    return userId ? { userId, threadKey: WHATSAPP_DIRECT_THREAD } : null;
+  }
+
+  mention(userId: string): string {
+    return /^[0-9]+$/u.test(userId) ? `@${userId}` : userId;
+  }
+
+  #session() {
+    return this.#handle.session;
+  }
+
+  #send(target: MessageTarget, content: AnyMessageContent): Effect.Effect<string, MessagingAdapterError> {
+    return Effect.gen({ self: this }, function* () {
+      yield* this.#allowPlace(target.platformChannelId);
+      const sentIds = yield* WhatsAppSentIds;
+      const quoteId = whatsAppQuoteId(target);
+      const quoted = quoteId ? this.#quoted(target, quoteId) : null;
+      const options: MiscMessageGenerationOptions | undefined = quoted ? { quoted } : undefined;
+      const sent = yield* this.#session()
+        .send(target.platformChannelId, content, options)
+        .pipe(
+          Effect.tapError((failure) => {
+            const cause = failure.cause;
+            return cause instanceof WhatsAppPostUnconfirmed
+              ? Effect.sync(() => {
+                  this.#track(target, cause.messageId, content);
+                  sentIds?.push(cause.messageId);
+                })
+              : Effect.void;
+          }),
+        );
+      const id = sent.key.id ?? "";
+      this.#track(target, id, content);
+      if (id) sentIds?.push(id);
+      return id;
+    });
+  }
+
+  #track(target: MessageTarget, id: string, content: AnyMessageContent): void {
+    this.#sentAt.set(id, Date.now());
+    if (this.#sentAt.size > 1_000) {
+      const oldest = this.#sentAt.keys().next().value;
+      if (oldest !== undefined) this.#sentAt.delete(oldest);
+    }
+    this.#handle.store.putPost(id, {
+      chatJid: target.platformChannelId,
+      threadKey: this.#threadKey(target, id),
+      own: true,
+    });
+    this.#handle.chats.rememberKey(id, {
+      chatJid: target.platformChannelId,
+      fromMe: true,
+      participant: null,
+      text: postedText(content),
+      media: POSTED_MEDIA.some((kind) => kind in content),
+    });
+  }
+
+  #editedText(messageId: string, text: string): void {
+    const facts = this.#handle.chats.keyOf(messageId);
+    if (facts) this.#handle.chats.rememberKey(messageId, { ...facts, text });
+  }
+
+  #threadKey(target: MessageTarget, postId: string): string {
+    if (!isJidGroup(target.platformChannelId)) return WHATSAPP_DIRECT_THREAD;
+    return target.replyThreadId ? whatsAppThreadKey(target) : postId;
+  }
+
+  rememberPost(target: MessageTarget, postId: string, text: string): void {
+    this.#handle.chats.rememberMessage({
+      id: postId,
+      chatJid: target.platformChannelId,
+      threadKey: this.#threadKey(target, postId),
+      authorId: whatsAppIdentity(this.#handle)?.number ?? "",
+      authorName: OPENBOT_AUTHOR_NAME,
+      text,
+      sentAt: new Date().toISOString(),
+    });
+  }
+
+  #checkPlace(chatJid: string): Effect.Effect<void, MessagingAdapterError> {
+    return this.#allowPlace(chatJid).pipe(
+      Effect.flatMap(() => {
+        const identity = whatsAppIdentity(this.#handle);
+        const user = isJidGroup(chatJid) ? null : userPart(chatJid);
+        const contact = user !== null && user !== identity?.number && chatJid.endsWith("@s.whatsapp.net");
+        return contact ? this.#checkAccount(user) : Effect.void;
+      }),
+      Effect.andThen(WhatsAppPostWaitsForConnection),
+      Effect.flatMap((waits) =>
+        waits || this.#session().socket()
+          ? Effect.void
+          : Effect.fail(new MessagingAdapterError({ cause: new Error("not_connected") })),
+      ),
+      Effect.mapError((failure) =>
+        failure.cause instanceof Error
+          ? new MessagingAdapterError({ cause: new WhatsAppPostNotSent(failure.cause.message) })
+          : failure,
+      ),
+    );
+  }
+
+  #allowPlace(chatJid: string): Effect.Effect<void, MessagingAdapterError> {
+    return Effect.suspend(() => {
+      const identity = whatsAppIdentity(this.#handle);
+      if (!identity) return Effect.fail(new MessagingAdapterError({ cause: new Error("not_linked") }));
+      const rules = this.#runtime.policy.rules(identity.number);
+      const user = isJidGroup(chatJid) ? null : userPart(chatJid);
+      const allowed = isJidGroup(chatJid)
+        ? rules.groups.has(chatJid)
+        : user === identity.number || (user !== null && allowsContact(rules, user));
+      if (!allowed) {
+        const unknown = !isJidGroup(chatJid) && parseWhatsAppPhoneNumber(user) === null;
+        return Effect.fail(
+          new MessagingAdapterError({ cause: new Error(unknown ? "place_unknown" : "place_not_allowed") }),
+        );
+      }
+      return isReadOnlyChat(rules, chatJid)
+        ? Effect.fail(new MessagingAdapterError({ cause: new Error("place_read_only") }))
+        : Effect.void;
+    });
+  }
+
+  #checkAccount(number: string): Effect.Effect<void, MessagingAdapterError> {
+    if (lacksCountryCode(number)) return Effect.fail(new MessagingAdapterError({ cause: new Error("no_account") }));
+    return this.#accountNumber(number).pipe(
+      Effect.flatMap((account) =>
+        account === null ? Effect.fail(new MessagingAdapterError({ cause: new Error("no_account") })) : Effect.void,
+      ),
+    );
+  }
+
+  #accountNumber(number: string): Effect.Effect<string | null> {
+    const socket = this.#session().socket();
+    if (!socket) return Effect.succeed(number);
+    if (this.#accounts?.socket !== socket) this.#accounts = { socket, numbers: new Map() };
+    const accounts = this.#accounts.numbers;
+    const known = accounts.get(number);
+    if (known) return Effect.succeed(known);
+    const forms = whatsAppNumberForms(number);
+    return this.#session()
+      .registered(forms)
+      .pipe(
+        Effect.timeoutOrElse({ duration: ACCOUNT_CHECK_TIMEOUT_MS, orElse: () => Effect.succeed(null) }),
+        Effect.orElseSucceed(() => null),
+        Effect.map((jids) => {
+          if (jids === null) return number;
+          if (jids.length === 0) return null;
+          const account = forms.find((form) => jids.includes(userJid(form))) ?? number;
+          for (const form of forms) accounts.set(form, account);
+          return account;
+        }),
+      );
+  }
+
+  #quoted(target: MessageTarget, messageId: string): WAMessage | null {
+    const facts = this.#handle.chats.keyOf(messageId);
+    if (!facts || facts.chatJid !== target.platformChannelId) return null;
+    if (isJidGroup(target.platformChannelId) && !facts.fromMe && !facts.participant) return null;
+    const t = this.#translate();
+    const text = facts.text.trim() || (facts.media ? t("status.messaging.whatsappQuotedMedia") : "");
+    if (!text) return null;
+    return {
+      key: {
+        remoteJid: target.platformChannelId,
+        id: messageId,
+        fromMe: facts.fromMe,
+        ...(facts.participant ? { participant: facts.participant } : {}),
+      },
+      message: { conversation: text },
+    };
+  }
+
+  #translate() {
+    return sourceTranslateFor(this.#runtime.policy.locale(whatsAppIdentity(this.#handle)?.number ?? ""));
+  }
+
+  #ownKey(target: MessageTarget, messageId: string): WAMessageKey {
+    return { remoteJid: target.platformChannelId, id: messageId, fromMe: true };
+  }
+
+  fits(body: MessageBody): boolean {
+    return this.#statusText(body).length <= WHATSAPP_TEXT_LIMIT;
+  }
+
+  #statusText(body: MessageBody): string {
+    const t = this.#translate();
+    const approvalMenu = whatsAppApprovalMenu(body);
+    const menu = [
+      approvalMenu ? t(approvalMenu) : "",
+      body.buttons?.some((button) => button.action === "stop") ? t("status.messaging.whatsappStopMenu") : "",
+    ].filter(Boolean);
+    return [whatsAppText(body.text), ...menu].join("\n\n");
+  }
+
+  readonly #mentions = Effect.fnUntraced(function* (this: WhatsAppAdapter, chatJid: string, text: string) {
+    const tags = new Set([...text.matchAll(MENTION_TOKENS)].flatMap((match) => match[1] ?? []));
+    if (!tags.size || !isJidGroup(chatJid)) return withMentions(text, taggedNumber);
+    const members = yield* this.#handle.session.groupMetadata(chatJid).pipe(
+      Effect.map((metadata) => metadata.participants),
+      Effect.timeoutOrElse({ duration: MENTION_LOOKUP_TIMEOUT_MS, orElse: () => Effect.succeed(null) }),
+      Effect.orElseSucceed(() => null),
+    );
+    if (!members) return withMentions(text, taggedNumber);
+    const found = new Map(
+      yield* Effect.forEach(
+        [...tags].filter(isDigitTag),
+        (digits) => this.#groupMember(members, digits).pipe(Effect.map((jid) => [digits, jid] as const)),
+        { concurrency: "unbounded" },
+      ),
+    );
+    const missed = yield* WhatsAppMissedTags;
+    for (const tag of tags) if (!found.get(tag)) missed?.add(`@${tag}`);
+    return withMentions(text, (tag) => found.get(tag) ?? null);
+  });
+
+  readonly #groupMember = Effect.fnUntraced(function* (
+    this: WhatsAppAdapter,
+    members: GroupMetadata["participants"],
+    digits: string,
+  ) {
+    const forms = whatsAppNumberForms(digits);
+    const named = firstNamed(members, forms);
+    if (named.length) return named.length === 1 ? (named[0] ?? null) : null;
+    if (!members.some((member) => isLidUser(member.id) && !member.phoneNumber)) return null;
+    const lids = yield* Effect.forEach(forms, (form) => this.#handle.session.lidOf(userJid(form)), {
+      concurrency: "unbounded",
+    });
+    const byLid = firstNamed(
+      members,
+      lids.flatMap((lid) => (lid ? (userPart(lid) ?? []) : [])),
+    );
+    return byLid.length === 1 ? (byLid[0] ?? null) : null;
+  });
+}
+
+function isDigitTag(tag: string): boolean {
+  return !tag.startsWith("+");
+}
+
+function taggedNumber(tag: string): string | null {
+  return isDigitTag(tag) ? userJid(tag) : null;
+}
+
+function firstNamed(members: GroupMetadata["participants"], users: readonly string[]): string[] {
+  return users.map((user) => membersNamed(members, user)).find((named) => named.length) ?? [];
+}
+
+function membersNamed(members: GroupMetadata["participants"], user: string): string[] {
+  const named = members.filter((member) =>
+    [member.id, member.lid, member.phoneNumber].some((jid) => jid && userPart(jid) === user),
+  );
+  return [...new Set(named.map((member) => jidNormalizedUser(member.id)))];
+}
+
+function withMentions(text: string, jidOf: (tag: string) => string | null): { text: string; mentions?: string[] } {
+  const mentions = new Set<string>();
+  const written = text.replace(MENTION_TOKENS, (token, tag: string | undefined) => {
+    const jid = tag ? jidOf(tag) : null;
+    if (!jid) return token;
+    mentions.add(jid);
+    return `@${userPart(jid) ?? tag}`;
+  });
+  return mentions.size ? { text: written, mentions: [...mentions] } : { text: written };
+}
+
+export interface WhatsAppDriverOptions {
+  runtime: WhatsAppRuntime;
+  waveform?: VoiceWaveformReader;
+}
+
+export function whatsAppDriver(options: WhatsAppDriverOptions): MessagingDriver {
+  const { runtime, waveform } = options;
+  return {
+    platform: "whatsapp",
+    requiredCredential: "whatsappStoreKey",
+    createAdapter(credentials) {
+      return new WhatsAppAdapter(runtime, whatsAppCredentials(credentials), waveform);
+    },
+    createTransport(credentials, identity) {
+      const values = whatsAppCredentials(credentials);
+      const handle = runtime.open(values.storeId, values.storeKey);
+      const me = whatsAppIdentity(handle) ?? { number: identity.workspaceId, lid: null };
+      const history = runtime.policy.history(identity.workspaceId);
+      if (history)
+        handle.chats.attach(
+          new WhatsAppArchive({
+            ...history,
+            folder: runtime.files.folder(history.connectionId),
+            session: handle.session,
+          }),
+        );
+      return new WhatsAppTransport({
+        runtime,
+        handle,
+        identity: () => {
+          const current = whatsAppIdentity(handle);
+          return { ...me, lid: current?.lid ?? me.lid, name: current?.name ?? me.name ?? null };
+        },
+        workspaceId: identity.workspaceId,
+      });
+    },
+  };
+}
+
+const POSTED_MEDIA = ["image", "video", "audio", "document", "sticker"] as const;
+
+function postedText(content: AnyMessageContent): string {
+  if ("text" in content && typeof content.text === "string") return content.text;
+  if ("caption" in content && typeof content.caption === "string") return content.caption;
+  return "";
+}
+
+function unconfirmedMessageId(failure: MessagingAdapterError): string | null {
+  return failure.cause instanceof WhatsAppPostUnconfirmed ? failure.cause.messageId : null;
+}
+
+function chatForms(chatJid: string, ownNumber: string | null): string[] {
+  const number = chatJid.endsWith("@s.whatsapp.net") ? userPart(chatJid) : null;
+  const forms = number ? whatsAppNumberForms(number) : [];
+  return forms.length > 1 && !forms.some((form) => form === ownNumber) ? forms.map(userJid) : [chatJid];
+}
+
+function newestEntries(entries: readonly AuthoredEntry[], limit: number): AuthoredEntry[] {
+  const sorted = entries.toSorted((left, right) => left.sentAt.localeCompare(right.sentAt));
+  const oldest = sorted.at(-limit)?.sentAt;
+  return oldest === undefined ? sorted : sorted.filter((entry) => entry.sentAt >= oldest);
+}
+
+function userPart(jid: string): string | null {
+  return jid.split("@")[0]?.split(":")[0] ?? null;
+}
+
+async function copySaved(path: string, destination: string, maxBytes: number): Promise<boolean> {
+  const { size } = await stat(path);
+  if (size > maxBytes) return false;
+  await copyFile(path, destination);
+  await chmod(destination, 0o600);
+  return true;
+}

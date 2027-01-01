@@ -1,0 +1,116 @@
+diff --git a/dist/audio/engine.d.ts b/dist/audio/engine.d.ts
+index 38311d6cecaae59b2a754b0ce9232df2338cfe06..02103668c523b72834fba2bd834ae6e29e5e0890 100644
+--- a/dist/audio/engine.d.ts
++++ b/dist/audio/engine.d.ts
+@@ -45,6 +45,8 @@ export type PlayOptions = {
+     duration?: number;
+     /** The material for this play only; the active theme is unchanged. Unknown names play the active theme. */
+     theme?: ThemeName;
++    /** Plays while sounds are off and before a user action, for a sound that the app plays on its own. */
++    force?: boolean;
+ };
+ /**
+  * Plays a sound immediately. Safe to call from anywhere — lazily creates
+diff --git a/dist/audio/engine.js b/dist/audio/engine.js
+index c1efb7d917aa0e4b42298a7fc22ea4ef5186405e..cc20a44a01489aefcb7e43c2b725af76ee47361d 100644
+--- a/dist/audio/engine.js
++++ b/dist/audio/engine.js
+@@ -13,6 +13,21 @@ import { renderRecipe } from "./render.js";
+ const WALK_GAP_MS = 1000;
+ let sharedContext = null;
+ let sharedBus = null;
++const QUIET_SUSPEND_MS = 10000;
++let quietSuspendTimer = null;
++let suspending = null;
++function suspendWhenQuiet(context) {
++    if (quietSuspendTimer !== null)
++        clearTimeout(quietSuspendTimer);
++    quietSuspendTimer = setTimeout(() => {
++        quietSuspendTimer = null;
++        if (context.state !== "running")
++            return;
++        suspending = context.suspend().catch(() => { }).finally(() => {
++            suspending = null;
++        });
++    }, QUIET_SUSPEND_MS);
++}
+ const voices = new Map();
+ let enabled = true;
+ let globalVolume = 1;
+@@ -65,10 +80,15 @@ export function unlock() {
+     const context = isBlocked() ? null : getAudioContext();
+     if (!context)
+         return Promise.resolve(false);
+-    if (context.state === "running")
++    if (context.state === "running" && !suspending) {
++        suspendWhenQuiet(context);
+         return Promise.resolve(true);
++    }
+     try {
+-        return context.resume().then(() => context.state === "running", () => false);
++        return (suspending ? suspending.then(() => context.resume()) : context.resume()).then(() => {
++            suspendWhenQuiet(context);
++            return context.state === "running";
++        }, () => false);
+     }
+     catch {
+         // Some browsers throw synchronously when audio is blocked.
+@@ -136,9 +156,10 @@ export function release(sound = "tap") {
+  */
+ export function playInContext(sound, options, interaction, part = "both", gesture) {
+     const name = resolveSound(sound);
+-    if (!enabled || !name)
++    const force = options?.force === true;
++    if ((!enabled && !force) || !name)
+         return;
+-    if (isBlocked())
++    if (!force && isBlocked())
+         return;
+     const holding = gesture ? `${name}:${gesture}` : name;
+     let played;
+@@ -168,14 +189,16 @@ export function playInContext(sound, options, interaction, part = "both", gestur
+         return;
+     // ponytail: bus built lazily inside render, only once a layer will actually sound
+     const getBus = () => (sharedBus ?? (sharedBus = createOutput(context)));
+-    if (context.state === "running") {
++    if (context.state === "running" && !suspending) {
+         renderRecipe(context, getBus, voices, name, played, part);
++        suspendWhenQuiet(context);
+     }
+     else {
+         try {
+-            void context.resume().then(() => {
+-                if (enabled && context.state === "running")
++            void (suspending ? suspending.then(() => context.resume()) : context.resume()).then(() => {
++                if ((enabled || force) && context.state === "running")
+                     renderRecipe(context, getBus, voices, name, played, part);
++                suspendWhenQuiet(context);
+             }, () => { });
+         }
+         catch {
+diff --git a/dist/audio/render.js b/dist/audio/render.js
+index 7b82d07e841ad7944a799caac2cdcf306f501626..b6a0393401407dd08778555432d95b9d4715f7f4 100644
+--- a/dist/audio/render.js
++++ b/dist/audio/render.js
+@@ -73,6 +73,8 @@ const HANDOFF_TIME = 0.08;
+ const NOTE_HANDOFF_TIME = 0.4;
+ /** The Artasaka press lets go 85–95 ms after it presses; a play with no real let-go waits this long. */
+ export const RELEASE_GAP = 0.09;
++/** The context time each cue's press and release last started. */
++const lastStarts = new Map();
+ /**
+  * A copy of `layer` bent by the play's context shape and its strike. A cue
+  * with `vary` also moves each layer's ring and tone a little on its own, so no
+@@ -125,6 +127,12 @@ export function renderRecipe(context, getBus, voices, sound, played, part) {
+     if (layers.length === 0)
+         return;
+     const now = context.currentTime;
++    // Plays queued while the context was not running, or made while its clock stood still, would all
++    // start at this one instant and add up to one very loud hit. Only the first of them plays.
++    const startKey = `${sound}:${part === "release" ? "release" : "press"}`;
++    if (now <= (lastStarts.get(startKey) ?? -Infinity))
++        return;
++    lastStarts.set(startKey, now);
+     const bus = getBus();
+     const { output, room } = bus;
+     const master = context.createGain();

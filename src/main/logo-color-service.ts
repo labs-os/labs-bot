@@ -1,0 +1,73 @@
+import {
+  type AppLogoColor,
+  type AppLogoColorPreference,
+  DEFAULT_APP_LOGO_COLOR,
+  isAppLogoColor,
+} from "@openbot/contracts/ipc";
+import { isDynamicRecord } from "@openbot/contracts/runtime-values";
+import { Effect, Semaphore } from "effect";
+import { type PreferenceFileFailure, readPreferenceFile, writePreferenceFile } from "./preference-file";
+
+export const LOGO_COLOR_PREFERENCE_FILE = "openbot-logo-color-preference-v1.json";
+const DEFAULT_PREFERENCE: AppLogoColorPreference = { color: DEFAULT_APP_LOGO_COLOR };
+
+const readLogoColorPreference = Effect.fn("LogoColorPreference.read")((path: string) =>
+  readPreferenceFile(path, (parsed): AppLogoColorPreference | null => {
+    if (!isDynamicRecord(parsed) || parsed.version !== 1 || !isAppLogoColor(parsed.color)) return null;
+    return { color: parsed.color };
+  }).pipe(Effect.catch(() => Effect.succeed(null))),
+);
+
+export function readSavedLogoColor(path: string): Effect.Effect<AppLogoColor> {
+  return readLogoColorPreference(path).pipe(Effect.map((saved) => (saved ?? DEFAULT_PREFERENCE).color));
+}
+
+export class LogoColorService {
+  readonly #path: string;
+  readonly #listeners = new Set<(preference: AppLogoColorPreference) => void>();
+  #preference: AppLogoColorPreference = { ...DEFAULT_PREFERENCE };
+  #chosen = false;
+  #writes = Semaphore.makeUnsafe(1);
+
+  constructor(input: { path: string }) {
+    this.#path = input.path;
+  }
+
+  get preference(): AppLogoColorPreference {
+    return { ...this.#preference };
+  }
+
+  get chosen(): boolean {
+    return this.#chosen;
+  }
+
+  load(): Effect.Effect<AppLogoColorPreference, PreferenceFileFailure> {
+    return Effect.gen({ self: this }, function* () {
+      const saved = yield* readLogoColorPreference(this.#path);
+      this.#chosen = saved !== null;
+      this.#preference = saved ?? { ...DEFAULT_PREFERENCE };
+      return this.preference;
+    });
+  }
+
+  set(preference: AppLogoColorPreference): Effect.Effect<AppLogoColorPreference, PreferenceFileFailure> {
+    return this.#writes.withPermit(this.#write(preference));
+  }
+
+  #write(preference: AppLogoColorPreference): Effect.Effect<AppLogoColorPreference, PreferenceFileFailure> {
+    return Effect.gen({ self: this }, function* () {
+      yield* writePreferenceFile(this.#path, { version: 1, color: preference.color });
+      this.#preference = { color: preference.color };
+      this.#chosen = true;
+      for (const listener of this.#listeners) listener(this.preference);
+      return this.preference;
+    }).pipe(Effect.uninterruptible);
+  }
+
+  subscribe(listener: (preference: AppLogoColorPreference) => void): () => void {
+    this.#listeners.add(listener);
+    return () => {
+      this.#listeners.delete(listener);
+    };
+  }
+}

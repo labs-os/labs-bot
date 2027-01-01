@@ -1,0 +1,49 @@
+import * as ExpoHaptics from "expo-haptics";
+import { useHapticsPreference } from "../../features/settings/model/haptics";
+import { isAndroid } from "./platform";
+
+let quiet = false;
+
+export function setHapticsQuiet(next: boolean): void {
+  quiet = next;
+}
+
+async function play(feedback: () => Promise<void>): Promise<void> {
+  const { enabled, ready } = useHapticsPreference.getState();
+  if (!ready || !enabled || quiet) return;
+  try {
+    await feedback();
+  } catch {}
+}
+
+export const haptics = {
+  selection: (): Promise<void> => play(() => ExpoHaptics.selectionAsync()),
+  impact: (style: "light" | "medium" | "heavy" | "soft" | "rigid" = "light"): Promise<void> =>
+    play(() =>
+      ExpoHaptics.impactAsync(
+        {
+          light: ExpoHaptics.ImpactFeedbackStyle.Light,
+          medium: ExpoHaptics.ImpactFeedbackStyle.Medium,
+          heavy: ExpoHaptics.ImpactFeedbackStyle.Heavy,
+          soft: ExpoHaptics.ImpactFeedbackStyle.Soft,
+          rigid: ExpoHaptics.ImpactFeedbackStyle.Rigid,
+        }[style],
+      ),
+    ),
+  longPress: (): Promise<void> =>
+    play(() =>
+      isAndroid
+        ? ExpoHaptics.performAndroidHapticsAsync(ExpoHaptics.AndroidHaptics.Long_Press)
+        : ExpoHaptics.impactAsync(ExpoHaptics.ImpactFeedbackStyle.Medium),
+    ),
+  notification: (type: "success" | "warning" | "error" = "success"): Promise<void> =>
+    play(() =>
+      ExpoHaptics.notificationAsync(
+        {
+          success: ExpoHaptics.NotificationFeedbackType.Success,
+          warning: ExpoHaptics.NotificationFeedbackType.Warning,
+          error: ExpoHaptics.NotificationFeedbackType.Error,
+        }[type],
+      ),
+    ),
+};

@@ -1,0 +1,67 @@
+import type { AppInfo } from "@openbot/contracts/ipc";
+import { getHotkeyManager } from "@tanstack/solid-hotkeys";
+import { createSignal, flush, onSettled } from "solid-js";
+import { appPort } from "./app-port";
+import type { AppProps } from "./app-providers";
+import { createSimpleContext } from "./simple-context";
+import { settleSoftwareRendering } from "./software-rendering";
+
+const Platform = createSimpleContext({
+  name: "Platform",
+  init: (props: AppProps & { appInfo?: AppInfo }) => {
+    const [appInfo, setAppInfo] = createSignal<AppInfo | null>(props.appInfo ?? null);
+    const readFocused = () => document.hasFocus() && document.visibilityState !== "hidden";
+    const [appFocused, setAppFocused] = createSignal(readFocused());
+    let infoFromHost = false;
+    let appFrame: HTMLDivElement | undefined;
+
+    onSettled(() => getHotkeyManager().activateScope("workspace"));
+    onSettled(() => {
+      const handleBlur = () => flush(() => setAppFocused(false));
+      const handleFocus = () => flush(() => setAppFocused(readFocused()));
+      window.addEventListener("blur", handleBlur);
+      window.addEventListener("focus", handleFocus);
+      document.addEventListener("visibilitychange", handleFocus);
+      if (!props.appInfo)
+        void appPort()
+          .getAppInfo()
+          .then((info) => {
+            infoFromHost = true;
+            settleSoftwareRendering(info.softwareRendering);
+            setAppInfo(info);
+          })
+          .catch(() =>
+            setAppInfo({
+              name: "OpenBot",
+              version: "unavailable",
+              platform: "darwin",
+              variant: "production",
+            }),
+          );
+      return () => {
+        window.removeEventListener("blur", handleBlur);
+        window.removeEventListener("focus", handleFocus);
+        document.removeEventListener("visibilitychange", handleFocus);
+      };
+    });
+
+    return {
+      appInfo,
+      appFocused,
+      appInfoLoadedFromHost: () => infoFromHost,
+      landingPreview: props.landingPreview === true,
+      peopleEnabled: props.peopleEnabled === true,
+      chatWindow: props.chatWindow ?? null,
+      emailWindow: props.emailWindow ?? null,
+      dashboardWindow: props.dashboardWindow ?? null,
+      secondaryWindow: Boolean(props.chatWindow || props.emailWindow || props.dashboardWindow),
+      appFrame: () => appFrame,
+      setAppFrameElement: (element: HTMLDivElement) => {
+        appFrame = element;
+      },
+    };
+  },
+});
+
+export const PlatformProvider = Platform.provider;
+export const usePlatform = Platform.use;

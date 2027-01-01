@@ -1,0 +1,37 @@
+diff --git a/templates/nsis/common.nsh b/templates/nsis/common.nsh
+index 5050279..ee19839 100644
+--- a/templates/nsis/common.nsh
++++ b/templates/nsis/common.nsh
+@@ -129,6 +129,9 @@ Name "${PRODUCT_NAME}" "${DoubleAmpersand}"
+   ${endif}
+ 
+   ${StdUtils.ExecShellAsUser} $0 "$launchLink" "open" "$startAppArgs"
++  !ifmacrodef customAfterStartApp
++    !insertmacro customAfterStartApp
++  !endif
+ !macroend
+ 
+ !define LogSet "!insertmacro LogSetMacro"
+diff --git a/templates/nsis/include/allowOnlyOneInstallerInstance.nsh b/templates/nsis/include/allowOnlyOneInstallerInstance.nsh
+index 7d08e55..1dc7c94 100644
+--- a/templates/nsis/include/allowOnlyOneInstallerInstance.nsh
++++ b/templates/nsis/include/allowOnlyOneInstallerInstance.nsh
+@@ -63,7 +63,7 @@
+ 
+ !macro FIND_PROCESS _FILE _RETURN
+   ${if} $IsPowerShellAvailable == 0
+-    nsExec::Exec `"$PowerShellPath" -NoProfile -NonInteractive -C "if ((Get-CimInstance -ClassName Win32_Process | ? {$$_.Path -and $$_.Path.StartsWith('$INSTDIR', 'CurrentCultureIgnoreCase')}).Count -gt 0) { exit 0 } else { exit 1 }"`
++    nsExec::Exec `"$PowerShellPath" -NoProfile -NonInteractive -C "if (@(Get-CimInstance -ClassName Win32_Process | ? {$$_.Path -and $$_.Path.StartsWith('$INSTDIR', 'CurrentCultureIgnoreCase')}).Count -gt 0) { exit 0 } else { exit 1 }"`
+     Pop ${_RETURN}
+   ${else}
+     !ifdef INSTALL_MODE_PER_ALL_USERS
+@@ -154,6 +154,9 @@
+         # Ask user to close it manually
+         ${if} $R1 > 1
+           MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(appCannotBeClosed)" /SD IDCANCEL IDRETRY loop
++          !ifmacrodef customAppCannotBeClosed
++            !insertmacro customAppCannotBeClosed
++          !endif
+           Quit
+         ${else}
+           Goto loop

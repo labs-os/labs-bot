@@ -1,0 +1,132 @@
+import { BITWARDEN_CONNECTOR_CAPABILITY } from "@openbot/contracts/team-protocol/bitwarden-connector-v1";
+import { ONEPASSWORD_CONNECTOR_CAPABILITY } from "@openbot/contracts/team-protocol/onepassword-connector-v1";
+import { PASSWORD_MANAGERS_CAPABILITY } from "@openbot/contracts/team-protocol/password-managers-v1";
+import { WHATSAPP_AGENT_CONNECTOR_CAPABILITY } from "@openbot/contracts/team-protocol/whatsapp-agent-connector-v1";
+import { WHATSAPP_CONNECTOR_CAPABILITY } from "@openbot/contracts/team-protocol/whatsapp-connector-v1";
+import { resolveCreationModel } from "@openbot/ui/features/agents/agent-creation-model";
+import { createMemo } from "solid-js";
+import { appPort } from "../../app-port";
+import { createSimpleContext } from "../../simple-context";
+import { useAgents } from "../agents/agents-context";
+import { useCustomAgents } from "../custom-agents/custom-agents-context";
+import { useCustomProviders } from "../custom-providers/custom-providers-context";
+import { useSetup } from "../onboarding/onboarding-context";
+import { remoteAdminServer } from "../servers/server-capabilities";
+import { useServerSettings } from "../servers/server-settings";
+import { useServers } from "../servers/servers-context";
+import { useSidebar } from "../sidebar/sidebar-context";
+import { bitwardenConnectorPort, hostBitwardenConnectorPort } from "./bitwarden-connector-port";
+import { createConnectorRegistry, createConnectorSet } from "./connector-registry";
+import { githubConnectorPort, hostGitHubConnectorPort } from "./github-connector-port";
+import { hostMessagingApi } from "./host-messaging-port";
+import { localMessagingApi, type MessagingApi, type MessagingConnectorOptions } from "./messaging-connector";
+import { hostOnePasswordConnectorPort, onePasswordConnectorPort } from "./onepassword-connector-port";
+import { hostPasswordManagerPort, passwordManagerPort } from "./password-manager-port";
+import { hostWhatsAppAgentPort, hostWhatsAppPort, whatsappAgentPort, whatsappPort } from "./whatsapp-connector";
+
+const context = createSimpleContext({
+  name: "ConnectorsProvider",
+  init: () => {
+    const { activeServer, hostStatus } = useServers();
+    const { publishLocalServer } = useServerSettings();
+    const { agentList, agentStatus, modelOptions, creationPreference, developmentCreation } = useAgents();
+    const { setupState } = useSetup();
+    const endpoints = useCustomProviders();
+    const localAgents = useCustomAgents();
+    const { collapseSidebarSection } = useSidebar();
+    const models = () => {
+      const options = modelOptions();
+      if (activeServer()?.kind !== "local" || options.length === 0) return undefined;
+      return {
+        modelOptions: options,
+        agentStatus: agentStatus(),
+        initial: resolveCreationModel(
+          creationPreference() ?? setupState(),
+          options,
+          agentStatus(),
+          developmentCreation(),
+        ),
+        customProviders: endpoints.customProviders(),
+        customAgents: localAgents.customAgents(),
+      };
+    };
+    const localMessaging = localMessagingApi();
+    const openLink = (url: string) => void appPort().openUrl(url);
+    const publishFirst = async () => {
+      if (hostStatus().phase !== "online") await publishLocalServer().catch(() => undefined);
+    };
+    const messaging: MessagingApi = {
+      ...localMessaging,
+      connect: async (target) => {
+        await publishFirst();
+        return localMessaging.connect(target);
+      },
+      reconnect: async (platform, workspaceId) => {
+        await publishFirst();
+        await localMessaging.reconnect(platform, workspaceId);
+      },
+      setEnabled: async (platform, workspaceId, enabled) => {
+        if (enabled) await publishFirst();
+        await localMessaging.setEnabled(platform, workspaceId, enabled);
+      },
+    };
+    const computer = createConnectorSet(
+      {
+        github: githubConnectorPort,
+        onePassword: onePasswordConnectorPort,
+        bitwarden: bitwardenConnectorPort,
+        passwordManagers: passwordManagerPort,
+        messaging,
+        whatsapp: whatsappPort,
+        whatsappAgent: whatsappAgentPort,
+      },
+      {
+        agents: agentList,
+        models,
+        onOrchestratorSection: (sectionId) => {
+          if (activeServer()?.kind === "local") collapseSidebarSection(sectionId);
+        },
+        openLink,
+      },
+    );
+    const target = createMemo(() => remoteAdminServer(activeServer(), "connectors-v1"));
+    const onePasswordTarget = createMemo(() => remoteAdminServer(activeServer(), ONEPASSWORD_CONNECTOR_CAPABILITY));
+    const bitwardenTarget = createMemo(() => remoteAdminServer(activeServer(), BITWARDEN_CONNECTOR_CAPABILITY));
+    const whatsappTarget = createMemo(() => remoteAdminServer(activeServer(), WHATSAPP_CONNECTOR_CAPABILITY));
+    const passwordManagersTarget = createMemo(() => remoteAdminServer(activeServer(), PASSWORD_MANAGERS_CAPABILITY));
+    const options: MessagingConnectorOptions = {
+      agents: agentList,
+      hostName: () =>
+        (target() ?? onePasswordTarget() ?? bitwardenTarget() ?? whatsappTarget() ?? passwordManagersTarget())?.name,
+      serverId: () => (target() ?? whatsappTarget())?.id,
+      openLink,
+    };
+    const github = hostGitHubConnectorPort(() => target()?.id);
+    const onePassword = hostOnePasswordConnectorPort(() => onePasswordTarget()?.id);
+    const bitwarden = hostBitwardenConnectorPort(() => bitwardenTarget()?.id);
+    const whatsapp = hostWhatsAppPort(() => whatsappTarget()?.id);
+    const whatsappAgent = hostWhatsAppAgentPort(
+      () => remoteAdminServer(activeServer(), WHATSAPP_AGENT_CONNECTOR_CAPABILITY)?.id,
+    );
+    const passwordManagers = hostPasswordManagerPort(() => passwordManagersTarget()?.id);
+    const host = createConnectorSet(
+      {
+        github: () => github,
+        onePassword: () => onePassword,
+        bitwarden: () => bitwarden,
+        passwordManagers: () => passwordManagers,
+        messaging: hostMessagingApi(
+          () => target()?.id,
+          () => window.openbot.messaging,
+          (link) => window.openbot.messaging.finishMessagingInstall({ link }),
+        ),
+        whatsapp: () => whatsapp,
+        whatsappAgent,
+      },
+      options,
+    );
+    return { active: createConnectorRegistry(activeServer, { computer, server: host }) };
+  },
+});
+export const ConnectorsProvider = context.provider;
+export const useConnectors = context.use;

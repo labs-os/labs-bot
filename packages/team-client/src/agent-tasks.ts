@@ -1,0 +1,142 @@
+import { chatTagReferences } from "@openbot/contracts/chat-tag-references";
+import {
+  type AgentTask,
+  type ConversationMessage,
+  isAgentAnswer,
+  ROUTINE_REPORTED_ANSWER_ITEM_TYPE,
+} from "@openbot/contracts/ipc";
+
+function latestTurnOfRun(messages: readonly ConversationMessage[], request: ConversationMessage) {
+  const turn = (turnId: string | undefined) =>
+    turnId ? messages.filter((message) => message.turnId === turnId && message.author === "assistant") : [];
+  const first = turn(request.turnId);
+  const answer = first.findLast(isAgentAnswer);
+  if (!answer || answer.itemType === ROUTINE_REPORTED_ANSWER_ITEM_TYPE) return first;
+  const after = messages.slice(messages.indexOf(request) + 1);
+  const nextRequest = after.findIndex((message) => message.author === "user" && message.turnId !== request.turnId);
+  const ofRun = nextRequest < 0 ? after : after.slice(0, nextRequest);
+  return turn(ofRun.findLast((message) => message.author === "assistant" && message.turnId)?.turnId);
+}
+
+export function routineRunDetails(messages: readonly ConversationMessage[], runId: string) {
+  const request = messages.find((message) => message.routine?.runId === runId);
+  if (!request) return undefined;
+  const turn = latestTurnOfRun(messages, request);
+  const steps = new Map<string, string>();
+  for (const message of turn) {
+    for (const step of message.trace?.steps ?? []) {
+      if (step.kind === "tool" && step.text?.trim()) steps.set(step.id, step.text.trim());
+    }
+  }
+  const answer = turn.findLast(isAgentAnswer);
+  return {
+    messageId: request.id,
+    instruction: request.text,
+    endedAt: answer?.createdAt,
+    steps: [...steps].slice(-4).map(([id, text]) => ({ id, text })),
+    answer: answer?.itemType === ROUTINE_REPORTED_ANSWER_ITEM_TYPE ? undefined : answer?.text,
+  };
+}
+
+export const TASKS_CLOSED_SHOWN = 2;
+
+export type TasksSectionId = "needsYou" | "working" | "waiting" | "closed";
+
+export interface TasksSection {
+  id: TasksSectionId;
+  tasks: AgentTask[];
+  count: number;
+}
+
+export const isAgentTaskOpen = (task: AgentTask): boolean => task.state !== "closed";
+export const isAgentTaskListed = (task: AgentTask): boolean => task.routineThreadOpened !== false;
+export const isAgentTaskActive = (task: AgentTask): boolean => task.state === "running" || task.state === "queued";
+
+export const taskNeedsYou = (task: AgentTask) => task.state === "idle" && task.outcome !== null;
+
+export const THREAD_ARCHIVE_DAYS = [1, 3, 7, 0] as const;
+export type ThreadArchiveDays = (typeof THREAD_ARCHIVE_DAYS)[number];
+
+export function finishedThreads(
+  tasks: readonly AgentTask[],
+  unreadCount: (task: AgentTask) => number | undefined,
+): AgentTask[] {
+  return tasks.filter(
+    (task) =>
+      task.state === "idle" &&
+      task.outcome !== "failed" &&
+      !task.awaitedReplies?.length &&
+      !task.liveMeeting &&
+      !task.routineId &&
+      unreadCount(task) === 0,
+  );
+}
+
+export function threadsOlderThan<Thread extends { updatedAt: string }>(
+  threads: readonly Thread[],
+  days: ThreadArchiveDays,
+  now: number = Date.now(),
+): Thread[] {
+  return threads.filter((thread) => Date.parse(thread.updatedAt) <= now - days * 86_400_000);
+}
+
+const taskWaits = (task: AgentTask) => task.state === "queued" || (task.state === "idle" && task.outcome === null);
+
+const newestFirst = (a: AgentTask, b: AgentTask) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+
+export function taskSections(
+  tasks: readonly AgentTask[],
+  showAllClosed: boolean,
+  waitsForYou?: (task: AgentTask) => boolean,
+): TasksSection[] {
+  const open = tasks.filter(isAgentTaskOpen).sort(newestFirst);
+  const closed = tasks
+    .filter((task) => !isAgentTaskOpen(task))
+    .sort((a, b) => Date.parse(b.closedAt ?? b.updatedAt) - Date.parse(a.closedAt ?? a.updatedAt));
+  const section = (id: TasksSectionId, shown: AgentTask[], count = shown.length): TasksSection => ({
+    id,
+    tasks: shown,
+    count,
+  });
+  const closedSection = section("closed", showAllClosed ? closed : closed.slice(0, TASKS_CLOSED_SHOWN), closed.length);
+  const blocked = (task: AgentTask) => task.state === "running" && (waitsForYou?.(task) ?? false);
+  return [
+    section(
+      "needsYou",
+      open.filter((task) => taskNeedsYou(task) || blocked(task)),
+    ),
+    section(
+      "working",
+      open.filter((task) => task.state === "running" && !blocked(task)),
+    ),
+    section("waiting", open.filter(taskWaits)),
+    closedSection,
+  ];
+}
+
+export function taskApproval<Item extends { agentId: string; threadId: string }>(
+  task: AgentTask,
+  approvals: readonly Item[],
+): Item | undefined {
+  return approvals.find((approval) => approval.agentId === task.agentId && approval.threadId === task.threadId);
+}
+
+export function taskTone(task: AgentTask): "working" | "danger" | "attention" | undefined {
+  if (task.state === "running") return "working";
+  if (task.state === "idle" && (task.outcome === "failed" || task.outcome === "interrupted")) return "danger";
+  return taskNeedsYou(task) ? "attention" : undefined;
+}
+
+export function plainTaskTitle(text: string): string {
+  let title = "";
+  let cursor = 0;
+  for (const tag of chatTagReferences(text)) {
+    title += text.slice(cursor, tag.start);
+    if (tag.kind !== "agent" || title.trim()) title += tag.name;
+    cursor = tag.end;
+  }
+  return (title + text.slice(cursor))
+    .replace(/^[\s,:]+/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}

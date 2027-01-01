@@ -1,0 +1,22 @@
+export const CONTACT_ROUTE = "/contact";
+
+export const CONTACT_PAGE = { path: CONTACT_ROUTE, imagePath: "/social/contact.png" } as const;
+
+export const CONTACT_EMAIL = "hello@labs.sa";
+
+export const CONTACT_TOPICS = [
+  { id: "setup", label: "Custom setup" },
+  { id: "partnership", label: "Partnership" },
+  { id: "press", label: "Press" },
+  { id: "other", label: "Something else" },
+] as const;
+
+export const CONTACT_LIMITS = {
+  name: 120,
+  company: 120,
+  message: 2_000,
+} as const;
+
+export function contactTopicLabel(id: string): string | null {
+  return CONTACT_TOPICS.find((topic) => topic.id === id)?.label ?? null;
+}

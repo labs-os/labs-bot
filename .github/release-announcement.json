@@ -1,0 +1,10 @@
+{
+  "version": "0.98.1",
+  "highlights": [
+    "Update your joined server to 0.98.1. If a workflow must drop new events while a run is open, select \"Skip the new event\" again in its run settings.",
+    "Keep your ChatGPT (Codex) agents working when other agents start at the same time. This was broken in 0.98.0 for agents with a local MCP server.",
+    "Get every event of a workflow handled. An email, webhook or chat message that comes during a run now waits in line.",
+    "Approve the changes that an agent proposes to a workflow with one tap in the chat.",
+    "Use OpenBot in Uzbek, and set the fn key as your talk key on a Mac."
+  ]
+}

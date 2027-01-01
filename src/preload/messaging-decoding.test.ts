@@ -1,0 +1,151 @@
+import { decodeMessagingInstallFinished } from "@openbot/contracts/ipc";
+import { describe, expect, it } from "vitest";
+import {
+  decodeMessagingInstallFinishedReply,
+  decodeTelegramLinkReply,
+  decodeWhatsAppGroupsReply,
+  decodeWhatsAppLinkStateReply,
+  decodeWhatsAppOverviewReply,
+} from "./messaging-decoding";
+
+const connection = {
+  workspaceId: "48600100200",
+  platform: "whatsapp",
+  enabled: true,
+  state: "connected",
+  workspaceName: "Ana (+•••••••0200)",
+  botUserId: "48600100200",
+  missingScopes: [],
+  retryAt: null,
+  credentials: "saved",
+  orchestratorAgentId: null,
+};
+const account = {
+  workspaceId: "48600100200",
+  ownNumber: false,
+  allowedSenders: [
+    { id: "48600100300", kind: "contact", name: "Ben" },
+    { id: "120363000000000000@g.us", kind: "group", name: "Team", readOnly: true, everyMessage: false },
+  ],
+  pendingRequests: [{ code: "ABC234", senderId: "48600100400", name: "Cara", expiresAt: "2026-10-30T12:00:00.000Z" }],
+};
+const overview = { connections: [connection], accounts: [account] };
+const linkState = { status: "waiting", qr: "2@abc,def", code: null, workspaceId: null, error: null };
+
+describe("WhatsApp replies from main", () => {
+  it("accepts an overview, a link state and a group list", () => {
+    expect(decodeWhatsAppOverviewReply(overview)).toEqual(overview);
+    expect(decodeWhatsAppLinkStateReply(linkState)).toEqual(linkState);
+    expect(decodeWhatsAppLinkStateReply({ ...linkState, qr: null, code: "ABCD1234" })).toMatchObject({
+      code: "ABCD1234",
+    });
+    const groups = { groups: [{ id: "120363000000000000@g.us", name: "Team" }] };
+    expect(decodeWhatsAppGroupsReply(groups)).toEqual(groups);
+  });
+
+  it.each([
+    { ...overview, accounts: undefined },
+    { ...overview, connections: [{ ...connection, platform: "signal" }] },
+    { ...overview, accounts: [{ ...account, ownNumber: "yes" }] },
+    { ...overview, accounts: [{ ...account, allowedSenders: [{ id: "+48 600", kind: "contact", name: "Ben" }] }] },
+    { ...overview, accounts: [{ ...account, allowedSenders: [{ id: "48600100300", kind: "group", name: "Ben" }] }] },
+    { ...overview, accounts: [{ ...account, allowedSenders: [{ id: "48600100300", kind: "channel", name: "Ben" }] }] },
+    {
+      ...overview,
+      accounts: [
+        { ...account, allowedSenders: [{ id: "48600100300", kind: "contact", name: "Ben", readOnly: "yes" }] },
+      ],
+    },
+    {
+      ...overview,
+      accounts: [
+        {
+          ...account,
+          allowedSenders: [{ id: "120363000000000000@g.us", kind: "group", name: "Team", everyMessage: 1 }],
+        },
+      ],
+    },
+    { ...overview, accounts: [{ ...account, pendingRequests: [{ ...account.pendingRequests[0], code: "abc" }] }] },
+    {
+      ...overview,
+      accounts: [{ ...account, pendingRequests: Array.from({ length: 4 }, () => account.pendingRequests[0]) }],
+    },
+    null,
+  ])("rejects a malformed overview %#", (value) => {
+    expect(() => decodeWhatsAppOverviewReply(value)).toThrow();
+  });
+
+  it.each([
+    { ...linkState, status: "done" },
+    { ...linkState, qr: "x".repeat(1_025) },
+    { ...linkState, code: "abcd1234" },
+    { ...linkState, error: "lost" },
+    { ...linkState, workspaceId: "" },
+    "waiting",
+  ])("rejects a malformed link state %#", (value) => {
+    expect(() => decodeWhatsAppLinkStateReply(value)).toThrow();
+  });
+
+  it.each([
+    { groups: [{ id: "48600100300@s.whatsapp.net", name: "Ben" }] },
+    { groups: [{ id: "120363000000000000@g.us", name: "x".repeat(257) }] },
+    { groups: Array.from({ length: 501 }, () => ({ id: "120363000000000000@g.us", name: "Team" })) },
+    {},
+  ])("rejects a malformed group list %#", (value) => {
+    expect(() => decodeWhatsAppGroupsReply(value)).toThrow();
+  });
+});
+
+describe("Telegram link replies from main", () => {
+  it("accepts a t.me link or no link", () => {
+    expect(decodeTelegramLinkReply("https://t.me/meetOpenBot?start=abc123")).toBe(
+      "https://t.me/meetOpenBot?start=abc123",
+    );
+    expect(decodeTelegramLinkReply(null)).toBeNull();
+  });
+
+  it.each([
+    "http://t.me/meetOpenBot?start=abc123",
+    "https://t.me.example.com/meetOpenBot",
+    "https://t.me:8443/meetOpenBot",
+    "javascript:alert(1)",
+    "",
+    42,
+    undefined,
+    { url: "https://t.me/meetOpenBot" },
+  ])("refuses %j", (value) => {
+    expect(() => decodeTelegramLinkReply(value)).toThrow("Invalid Telegram link response.");
+  });
+});
+
+describe("Slack and Discord install results from main", () => {
+  const finished = { platform: "discord", serverId: null, accepted: false };
+
+  it("keeps only the platform, the server and the result", () => {
+    expect(decodeMessagingInstallFinished({ ...finished, nonce: "nonce", grant: "grant" })).toEqual(finished);
+    expect(decodeMessagingInstallFinished({ ...finished, platform: "slack", serverId: "server-1" })).toEqual({
+      platform: "slack",
+      serverId: "server-1",
+      accepted: false,
+    });
+  });
+
+  it.each([
+    null,
+    "discord",
+    { ...finished, platform: "telegram" },
+    { ...finished, serverId: 1 },
+    { ...finished, accepted: "yes" },
+  ])("drops an invalid result", (value) => {
+    expect(decodeMessagingInstallFinished(value)).toBeNull();
+  });
+});
+
+describe("Messaging install replies from main", () => {
+  it("accepts only a boolean", () => {
+    expect(decodeMessagingInstallFinishedReply(true)).toBe(true);
+    expect(decodeMessagingInstallFinishedReply(false)).toBe(false);
+    expect(() => decodeMessagingInstallFinishedReply("true")).toThrow();
+    expect(() => decodeMessagingInstallFinishedReply({ accepted: true })).toThrow();
+  });
+});

@@ -1,0 +1,839 @@
+import {
+  CODEX_LIVE_VOICES,
+  type CodexLiveVoice,
+  chosenSpeechVoice,
+  cloudSpeechModel,
+  type DictationKeyProvider,
+  ELEVENLABS_VOICE_MODEL_ID,
+  GEMINI_LIVE_PROVIDER_NAME,
+  isElevenLabsSpeechVoice,
+  isLocalSpeechModelId,
+  isSpeechVoice,
+  isVoiceModelId,
+  isVoiceTurnPause,
+  isXaiSpeechVoice,
+  LOCAL_SERVER_ID,
+  LOCAL_SPEECH_MODELS,
+  type SpeechKeyProvider,
+  type SpeechModelId,
+  VOICE_KEY_PROVIDER_NAMES,
+  VOICE_MODELS,
+  VOICE_TURN_PAUSE_LIMITS,
+  VOICE_TURN_PAUSES,
+  type VoiceModelId,
+  voiceAutoUpdateEnabled,
+} from "@openbot/contracts/ipc";
+import { serverAddressHost, shortVoiceServerModel } from "@openbot/contracts/voice-server";
+import {
+  Button,
+  buttonVariants,
+  Input,
+  Item,
+  ItemActions,
+  ItemContent,
+  ItemDescription,
+  ItemGroup,
+  ItemTitle,
+  Pencil,
+  Play,
+  Popover,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+  SettingsSection,
+  Stop,
+  SwitchField,
+} from "@openbot/ui";
+import { TalkKeyRecorder } from "@openbot/ui/features/settings/TalkKeyRecorder";
+import { useText } from "@openbot/ui/text";
+import { createMemo, createSignal, createStore, Show } from "solid-js";
+import { setVoiceTalkKey, useVoiceTalkKey, watchDesktopFnKey } from "../conversation/voice-talk-key";
+import type { CodexLiveAccess } from "../speech/codex-live-access";
+import { type LiveVoiceAccountChoice, LiveVoiceAccountRow } from "./LiveVoiceAccountRow";
+import { LiveVoiceModelRow } from "./LiveVoiceModelRow";
+import { MeetModelSetting } from "./MeetModelSetting";
+import { SpeechSettingsRows } from "./SpeechSettingsRows";
+import type { SettingsVoiceStore } from "./settings-voice-store";
+import { PreferredLanguagesRow, VoiceLanguageRow } from "./VoiceLanguageRow";
+import { VoiceLanguagesDialog } from "./VoiceLanguagesDialog";
+import { ChoiceSegments, type ModelState, VoiceModelCard, VoiceModelSheet } from "./VoiceModelPicker";
+import { type ModelDownload, ModelDownloadToasts, VoiceKeyRow } from "./VoiceModelRow";
+import { VoiceServerDialog } from "./VoiceServerDialog";
+import { type ModelKind, SPEAK_MODELS, SPEECH_VOICE_OPTIONS } from "./voice-model-catalog";
+import { useVoiceLanguageState, VoiceModelUpgradeBanner } from "./voice-settings-shared";
+
+type LiveVoiceChoice = CodexLiveVoice | "automatic";
+
+function pauseMilliseconds(input: string, digits: ReadonlyMap<string, string>): number | null {
+  const seconds = input
+    .trim()
+    .replace(/./gu, (character) => digits.get(character) ?? character)
+    .replace(/[,٫]/u, ".");
+  if (!/^(?:\d+(?:\.\d{0,3})?|\.\d{1,3})$/u.test(seconds)) return null;
+  const ms = Math.round(Number(seconds) * 1_000);
+  return isVoiceTurnPause(ms) ? ms : null;
+}
+
+function VoicePauseControl(props: {
+  value: number | undefined;
+  mount: HTMLElement | undefined;
+  onChange: (ms: number) => void;
+}) {
+  const { t, format } = useText();
+  const [draft, setDraft] = createSignal<string | null>(null);
+  const preset = () => VOICE_TURN_PAUSES.find((ms) => ms === props.value);
+  const seconds = (ms: number) => format.number(ms / 1_000);
+  const label = (ms: number) => t("settings.voice.pause.seconds", { seconds: seconds(ms) });
+  const custom = () => props.value !== undefined && preset() === undefined;
+  const triggerText = () =>
+    custom() && props.value !== undefined ? label(props.value) : t("settings.voice.pause.custom");
+  const digits = createMemo(() => {
+    const map = new Map<string, string>();
+    for (let digit = 0; digit < 10; digit++) {
+      map.set(format.number(digit), String(digit));
+      map.set(String.fromCharCode(0x660 + digit), String(digit));
+    }
+    return map;
+  });
+  const parsed = createMemo(() => pauseMilliseconds(draft() ?? "", digits()));
+  let input: HTMLInputElement | undefined;
+
+  function save() {
+    const ms = parsed();
+    if (ms === null) return;
+    setDraft(null);
+    if (ms !== props.value) props.onChange(ms);
+  }
+
+  return (
+    <ItemActions class="voice-pause-actions">
+      <ChoiceSegments
+        label={t("settings.voice.pause.title")}
+        value={preset() ?? null}
+        disabled={props.value === undefined}
+        options={VOICE_TURN_PAUSES.map((ms) => ({ value: ms, label: label(ms) }))}
+        onChange={props.onChange}
+      />
+      <Popover.Root
+        modal
+        open={draft() !== null}
+        onOpenChange={(open) => setDraft(open && props.value !== undefined ? seconds(props.value) : null)}
+        placement="bottom-end"
+        gutter={6}
+      >
+        <Popover.Trigger
+          class={buttonVariants({ variant: "outline", size: "sm" })}
+          disabled={props.value === undefined}
+        >
+          {triggerText()}
+          <Show when={custom()}>
+            <Pencil aria-hidden="true" />
+          </Show>
+        </Popover.Trigger>
+        <Popover.Portal mount={props.mount ?? document.body}>
+          <Popover.Content
+            class="ui-popover-menu-surface voice-pause-popover"
+            onOpenAutoFocus={(event) => {
+              event.preventDefault();
+              input?.focus({ preventScroll: true });
+              input?.select();
+            }}
+          >
+            <Popover.Title class="voice-pause-title">{t("settings.voice.pause.title")}</Popover.Title>
+            <Input
+              ref={(element) => {
+                input = element;
+              }}
+              type="text"
+              inputmode="decimal"
+              size="sm"
+              aria-label={t("settings.voice.pause.title")}
+              value={draft() ?? ""}
+              invalid={parsed() === null}
+              onValueChange={setDraft}
+              onKeyDown={(event) => {
+                if (event.key !== "Enter" || event.isComposing) return;
+                event.preventDefault();
+                save();
+              }}
+            />
+            <Popover.Description class="voice-pause-range">
+              {t("settings.voice.pause.range", {
+                min: seconds(VOICE_TURN_PAUSE_LIMITS.minimum),
+                max: seconds(VOICE_TURN_PAUSE_LIMITS.maximum),
+              })}
+            </Popover.Description>
+            <div class="voice-pause-buttons">
+              <Button type="button" size="sm" variant="ghost" onClick={() => setDraft(null)}>
+                {t("common.cancel")}
+              </Button>
+              <Button type="button" size="sm" disabled={parsed() === null} onClick={save}>
+                {t("common.save")}
+              </Button>
+            </div>
+          </Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>
+    </ItemActions>
+  );
+}
+
+interface SettingsVoiceTabProps {
+  meetEnabled?: boolean | undefined;
+  store: SettingsVoiceStore;
+  selectMount: HTMLElement | undefined;
+  codexLiveAccess?: CodexLiveAccess | undefined;
+  onConnectCodex?: (() => void) | undefined;
+  liveVoiceAccount?: LiveVoiceAccountChoice | undefined;
+  platform?: "darwin" | "win32" | "linux" | undefined;
+}
+
+export function SettingsVoiceTab(props: SettingsVoiceTabProps) {
+  const { t } = useText();
+  const talkKey = useVoiceTalkKey(() => props.platform);
+  const watchFnKey = () => (props.platform === "darwin" ? watchDesktopFnKey : undefined);
+  const [panel, setPanel] = createStore<{ sheet: ModelKind | null; languages: boolean; server: boolean }>({
+    sheet: null,
+    languages: false,
+    server: false,
+  });
+  const {
+    settings,
+    activeModel,
+    server,
+    serverDictates,
+    preferredLanguages,
+    chosenLanguages,
+    canBeAutomatic,
+    listenModels,
+    listenState,
+    activeListen,
+    shownLanguage,
+    modelLanguages,
+    allowAutomaticLanguage,
+    languageDescription,
+    languageLocked,
+    chooseLanguage,
+    tinyAsrControls,
+    suggestedUpgrade,
+    suggestedUpgradeReady,
+    applySuggestedUpgrade,
+    dismissSuggestedUpgrade,
+    autoUpdateEnabled,
+  } = useVoiceLanguageState(() => props.store);
+  const serverSpeaks = () => server()?.routes.speech === true;
+  const serverSpeakNote = () => {
+    if (!serverSpeaks()) return undefined;
+    return speech().settings?.readReplies
+      ? t("settings.voice.speech.serverSpeaks")
+      : t("settings.voice.speech.serverVoice");
+  };
+
+  const speech = () => props.store.state.speech;
+  const speechAutoUpdateEnabled = () => {
+    const saved = speech().settings;
+    return saved ? voiceAutoUpdateEnabled(saved) : true;
+  };
+  const geminiLiveKeyKnown = () => Boolean(speech().settings?.geminiLive) && props.store.state.geminiLiveKey !== null;
+  const elevenLabsKeySaved = () => props.store.state.statuses[ELEVENLABS_VOICE_MODEL_ID]?.phase === "ready";
+  const cloudProvider = (): DictationKeyProvider | undefined => {
+    const model = activeModel();
+    return model?.kind === "cloud" ? model.provider : undefined;
+  };
+  const cloudKeySaved = () => {
+    const id = settings()?.modelId;
+    return id ? props.store.state.statuses[id]?.phase === "ready" : false;
+  };
+  const saveCloudKey = (provider: DictationKeyProvider, key: string) =>
+    provider === "elevenlabs"
+      ? props.store.saveSpeechApiKey(provider, key)
+      : props.store.saveDictationApiKey(provider, key);
+  const removeCloudKey = (provider: DictationKeyProvider) =>
+    void (provider === "elevenlabs"
+      ? props.store.removeSpeechApiKey(provider)
+      : props.store.removeDictationApiKey(provider));
+
+  const downloads = createMemo((): ModelDownload[] => {
+    const local: ModelDownload[] = VOICE_MODELS.flatMap((model) => {
+      const status = props.store.state.statuses[model.id];
+      return model.kind === "local" && status
+        ? [{ id: model.id, name: model.name, progress: status.progress ?? 0, ready: status.phase === "ready" }]
+        : [];
+    });
+    for (const model of LOCAL_SPEECH_MODELS) {
+      const status = speech().statuses[model.id];
+      if (status) {
+        local.push({
+          id: model.id,
+          name: model.name,
+          progress: status.progress ?? 0,
+          ready: status.phase === "ready",
+        });
+      }
+    }
+    return local;
+  });
+  const running = createMemo(() => {
+    const ids = VOICE_MODELS.filter((model) => props.store.state.statuses[model.id]?.phase === "downloading").map(
+      (model): string => model.id,
+    );
+    for (const model of LOCAL_SPEECH_MODELS) {
+      if (speech().statuses[model.id]?.phase === "downloading") ids.push(model.id);
+    }
+    return ids;
+  });
+  const cancelDownload = (id: string) => {
+    if (isLocalSpeechModelId(id)) props.store.cancelSpeech(id);
+    else if (isVoiceModelId(id)) props.store.cancel(id);
+  };
+
+  const speechModel = () => speech().settings?.modelId;
+  const speechCloud = () => {
+    const id = speechModel();
+    return id ? cloudSpeechModel(id) : undefined;
+  };
+  const speechStatus = () => {
+    const status = speech().status;
+    return status && status.modelId === speechModel() ? status : null;
+  };
+  const speechReady = () => speechStatus()?.phase === "ready";
+  const speechKeySaved = (provider: SpeechKeyProvider) =>
+    provider === "elevenlabs" ? elevenLabsKeySaved() : speechStatus()?.phase === "ready";
+  const speakState = (id: SpeechModelId): ModelState => {
+    const chosen = speechModel() === id;
+    const cloud = cloudSpeechModel(id);
+    if (cloud) {
+      const needsKey = chosen
+        ? !speechKeySaved(cloud.provider)
+        : cloud.provider === "elevenlabs" && !elevenLabsKeySaved();
+      return { phase: null, progress: null, message: null, chosen, needsKey };
+    }
+    const status = isLocalSpeechModelId(id) ? (speech().statuses[id] ?? (chosen ? speechStatus() : null)) : null;
+    return {
+      phase: status?.phase ?? null,
+      progress: status?.progress ?? null,
+      message: status?.message ?? null,
+      chosen,
+      needsKey: false,
+    };
+  };
+  const recommendedSpeechModelId = () => speech().defaults?.recommendedModelId;
+  const activeSpeak = () => SPEAK_MODELS.find((model) => model.id === speechModel());
+
+  const voiceOptions = (): string[] => SPEECH_VOICE_OPTIONS[speechCloud()?.provider ?? "local"];
+  const chosenVoice = (): string | null => {
+    const saved = speech().settings;
+    return saved && chosenSpeechVoice(saved);
+  };
+  const chooseVoice = (voice: string) => {
+    if (voice === chosenVoice()) return;
+    if (isSpeechVoice(voice)) props.store.setSpeechVoice(voice);
+    else if (isElevenLabsSpeechVoice(voice)) props.store.setElevenLabsVoice(voice);
+    else if (isXaiSpeechVoice(voice)) props.store.setXaiVoice(voice);
+  };
+
+  const keyNeeded = (provider: DictationKeyProvider | SpeechKeyProvider) =>
+    t("settings.voice.apiKey.needed", { provider: VOICE_KEY_PROVIDER_NAMES[provider] });
+  const listenKeyNote = () => {
+    const provider = cloudProvider();
+    return provider && !cloudKeySaved() ? keyNeeded(provider) : undefined;
+  };
+  const speakKeyNote = () => {
+    const provider = speechCloud()?.provider;
+    return provider && !speechKeySaved(provider) ? keyNeeded(provider) : undefined;
+  };
+  const activeListenState = () => {
+    const id = settings()?.modelId;
+    return id ? listenState(id) : null;
+  };
+  const activeSpeakState = () => {
+    const id = speechModel();
+    return id ? speakState(id) : null;
+  };
+  const closeSheet = () =>
+    setPanel((current) => {
+      current.sheet = null;
+    });
+
+  const liveVoice = (): LiveVoiceChoice => speech().settings?.codexLiveVoice ?? "automatic";
+  const liveVoiceName = (voice: LiveVoiceChoice) =>
+    voice === "automatic" ? t("settings.voice.language.automatic") : voice.charAt(0).toUpperCase() + voice.slice(1);
+
+  return (
+    <>
+      <Show when={suggestedUpgrade()}>
+        {(upgrade) => (
+          <VoiceModelUpgradeBanner
+            upgrade={upgrade()}
+            ready={suggestedUpgradeReady()}
+            disabled={!settings()}
+            class="voice-upgrade-banner-top"
+            onSwitch={() => applySuggestedUpgrade(upgrade())}
+            onDismiss={() => dismissSuggestedUpgrade(upgrade())}
+          />
+        )}
+      </Show>
+      <div class="voice-model-cards">
+        <div data-settings-row="settings.voice.recognition.title">
+          <VoiceModelCard
+            kind="listen"
+            model={activeListen()}
+            state={activeListenState()}
+            languages={preferredLanguages()}
+            note={serverDictates() ? t("settings.voice.model.serverDictates") : undefined}
+            noteAction={
+              <Show when={activeModel()}>
+                {(model) => (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    type="button"
+                    aria-label={t("settings.voice.model.useLabel", { name: model().name })}
+                    onClick={() => props.store.useModel(model().id)}
+                  >
+                    {t("settings.voice.model.use")}
+                  </Button>
+                )}
+              </Show>
+            }
+            keyNote={listenKeyNote()}
+            disabled={!settings()}
+            onChange={() =>
+              setPanel((current) => {
+                current.sheet = "listen";
+              })
+            }
+            onDownload={() => {
+              const id = settings()?.modelId;
+              if (id) props.store.download(id);
+            }}
+            onCancel={() => {
+              const id = settings()?.modelId;
+              if (id) props.store.cancel(id);
+            }}
+          />
+        </div>
+        <div data-settings-row="settings.voice.replyVoice.title">
+          <VoiceModelCard
+            kind="speak"
+            model={activeSpeak()}
+            state={activeSpeakState()}
+            languages={preferredLanguages()}
+            recommendedId={recommendedSpeechModelId()}
+            note={serverSpeakNote()}
+            keyNote={speakKeyNote()}
+            disabled={!speech().settings}
+            onChange={() =>
+              setPanel((current) => {
+                current.sheet = "speak";
+              })
+            }
+            onDownload={() => props.store.downloadSpeech()}
+            onCancel={() => props.store.cancelSpeech()}
+          />
+        </div>
+      </div>
+
+      <SettingsSection
+        data-settings-row="settings.voice.dictation.section"
+        title={t("settings.voice.dictation.section")}
+      >
+        <ItemGroup class="settings-modal-card">
+          <PreferredLanguagesRow
+            languages={chosenLanguages()}
+            description={t(
+              !serverDictates() && settings()?.modelId === "tinyasr"
+                ? "settings.voice.languages.tinyasrDescription"
+                : "settings.voice.languages.description",
+            )}
+            disabled={!settings()}
+            onEdit={() =>
+              setPanel((current) => {
+                current.languages = true;
+              })
+            }
+          />
+          <VoiceLanguageRow
+            value={shownLanguage()}
+            languages={modelLanguages()}
+            allowAutomatic={allowAutomaticLanguage()}
+            description={languageDescription()}
+            disabled={languageLocked()}
+            mount={props.selectMount}
+            onChoose={chooseLanguage}
+          />
+          <Show when={!serverDictates()}>
+            <SwitchField
+              data-settings-row="settings.voice.autoUpdate.title"
+              checked={autoUpdateEnabled()}
+              disabled={!settings()}
+              onChange={(checked) => props.store.setAutoUpdateModel(checked)}
+              label={t("settings.voice.autoUpdate.title")}
+              description={t("settings.voice.autoUpdate.description")}
+            />
+          </Show>
+          <Show when={cloudProvider()} keyed>
+            {(provider) => (
+              <VoiceKeyRow
+                providerName={VOICE_KEY_PROVIDER_NAMES[provider]}
+                saved={cloudKeySaved()}
+                onSave={(key) => saveCloudKey(provider, key)}
+                onRemove={() => removeCloudKey(provider)}
+              />
+            )}
+          </Show>
+        </ItemGroup>
+      </SettingsSection>
+
+      <Show when={props.meetEnabled}>
+        <MeetModelSetting serverId={LOCAL_SERVER_ID} callId={null} mount={props.selectMount} store={props.store} />
+      </Show>
+
+      <SettingsSection title={t("settings.voice.speech.section")}>
+        <ItemGroup class="settings-modal-card">
+          <SwitchField
+            data-settings-row="settings.voice.speech.readReplies.title"
+            checked={speech().settings?.readReplies ?? false}
+            disabled={!speech().settings}
+            onChange={(checked) => props.store.setReadReplies(checked)}
+            label={t("settings.voice.speech.readReplies.title")}
+            description={t("settings.voice.speech.readReplies.description")}
+          />
+          <SpeechSettingsRows
+            voice={chosenVoice()}
+            voices={voiceOptions()}
+            speed={props.store.speechSpeed()}
+            disabled={!speech().settings}
+            hideVoice={serverSpeaks()}
+            selectMount={props.selectMount}
+            onVoice={chooseVoice}
+            onSpeed={props.store.setSpeechSpeed}
+          >
+            <Button
+              variant="ghost"
+              size="sm"
+              type="button"
+              disabled={!speechReady()}
+              onClick={() => void props.store.listen(t("settings.voice.speech.sample"))}
+            >
+              <Show when={speech().listening} fallback={<Play size={14} aria-hidden="true" />}>
+                <Stop size={14} aria-hidden="true" />
+              </Show>
+              {speech().listening ? t("settings.voice.speech.voice.stop") : t("settings.voice.speech.voice.listen")}
+            </Button>
+          </SpeechSettingsRows>
+          <Show when={!serverSpeaks()}>
+            <SwitchField
+              data-settings-row="settings.voice.speech.autoUpdate.title"
+              checked={speechAutoUpdateEnabled()}
+              disabled={!speech().settings}
+              onChange={(checked) => props.store.setSpeechAutoUpdateModel(checked)}
+              label={t("settings.voice.speech.autoUpdate.title")}
+              description={t("settings.voice.speech.autoUpdate.description")}
+            />
+          </Show>
+          <Show when={speechCloud()?.provider} keyed>
+            {(provider) => (
+              <VoiceKeyRow
+                providerName={VOICE_KEY_PROVIDER_NAMES[provider]}
+                saved={speechKeySaved(provider)}
+                onSave={(key) => props.store.saveSpeechApiKey(provider, key)}
+                onRemove={() => void props.store.removeSpeechApiKey(provider)}
+              />
+            )}
+          </Show>
+        </ItemGroup>
+      </SettingsSection>
+
+      <SettingsSection title={t("settings.voice.talk.section")}>
+        <ItemGroup class="settings-modal-card">
+          <SwitchField
+            data-settings-row="settings.voice.smartTurn.title"
+            checked={speech().settings?.smartTurn ?? false}
+            disabled={!speech().settings}
+            onChange={props.store.setSmartTurn}
+            label={t("settings.voice.smartTurn.title")}
+            description={t("settings.voice.smartTurn.description")}
+          />
+          <Item data-settings-row="settings.voice.pause.title" class="settings-modal-row voice-pause-row">
+            <ItemContent>
+              <ItemTitle>{t("settings.voice.pause.title")}</ItemTitle>
+              <ItemDescription>{t("settings.voice.pause.description")}</ItemDescription>
+            </ItemContent>
+            <VoicePauseControl
+              value={speech().settings?.turnPauseMs}
+              mount={props.selectMount}
+              onChange={props.store.setTurnPause}
+            />
+          </Item>
+          <Item data-settings-row="settings.voice.talkKey.title" class="settings-modal-row">
+            <ItemContent>
+              <ItemTitle>{t("settings.voice.talkKey.title")}</ItemTitle>
+              <ItemDescription>{t("settings.voice.talkKey.description")}</ItemDescription>
+            </ItemContent>
+            <ItemActions>
+              <TalkKeyRecorder
+                binding={talkKey()}
+                onChange={(key) => setVoiceTalkKey(key, talkKey().platform)}
+                watchFnKey={watchFnKey()}
+              />
+            </ItemActions>
+          </Item>
+        </ItemGroup>
+      </SettingsSection>
+
+      <SettingsSection title={t("settings.voice.live.section")}>
+        <ItemGroup class="settings-modal-card">
+          <Show
+            when={props.codexLiveAccess !== "signIn"}
+            fallback={
+              <Item data-settings-row="settings.voice.speech.codexLive.title" class="settings-modal-row">
+                <ItemContent>
+                  <ItemTitle>{t("settings.voice.speech.codexLive.title")}</ItemTitle>
+                  <ItemDescription>{t("settings.voice.live.signIn")}</ItemDescription>
+                </ItemContent>
+                <Show when={props.onConnectCodex}>
+                  {(connect) => (
+                    <ItemActions>
+                      <Button variant="outline" size="sm" type="button" onClick={() => connect()()}>
+                        {t("settings.voice.server.connect")}
+                      </Button>
+                    </ItemActions>
+                  )}
+                </Show>
+              </Item>
+            }
+          >
+            <SwitchField
+              data-settings-row="settings.voice.speech.codexLive.title"
+              checked={speech().settings?.codexLive ?? false}
+              disabled={!speech().settings}
+              onChange={(checked) => props.store.setCodexLive(checked)}
+              label={t("settings.voice.speech.codexLive.title")}
+              description={t("settings.voice.speech.codexLive.description")}
+            />
+            <Item class="settings-modal-row">
+              <ItemContent>
+                <ItemTitle>{t("settings.voice.speech.voice.title")}</ItemTitle>
+                <ItemDescription>{t("settings.voice.speech.voice.description")}</ItemDescription>
+              </ItemContent>
+              <ItemActions>
+                <Select<LiveVoiceChoice>
+                  class="settings-modal-select"
+                  options={["automatic", ...CODEX_LIVE_VOICES]}
+                  value={liveVoice()}
+                  onChange={(next) => next && props.store.setCodexLiveVoice(next === "automatic" ? null : next)}
+                  disabled={!speech().settings?.codexLive}
+                  placement="bottom-end"
+                  itemComponent={(selectProps) => (
+                    <SelectItem item={selectProps.item}>{liveVoiceName(selectProps.item.rawValue)}</SelectItem>
+                  )}
+                >
+                  <SelectTrigger size="sm" aria-label={t("settings.voice.speech.voice.title")}>
+                    <SelectValue<LiveVoiceChoice>>
+                      {(state) => {
+                        const voice = state.selectedOption();
+                        return voice && liveVoiceName(voice);
+                      }}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent mount={props.selectMount} />
+                </Select>
+              </ItemActions>
+            </Item>
+            <LiveVoiceModelRow
+              model={speech().settings?.codexLiveModel ?? null}
+              disabled={!speech().settings?.codexLive}
+              selectMount={props.selectMount}
+              onChange={props.store.setCodexLiveModel}
+            />
+            <Show when={props.liveVoiceAccount}>
+              {(choice) => (
+                <LiveVoiceAccountRow
+                  choice={choice()}
+                  disabled={!speech().settings?.codexLive}
+                  selectMount={props.selectMount}
+                />
+              )}
+            </Show>
+          </Show>
+          <SwitchField
+            data-settings-row="settings.voice.layered.title"
+            checked={speech().settings?.layeredVoice ?? false}
+            disabled={!speech().settings}
+            onChange={(checked) => props.store.setLayeredVoice(checked)}
+            label={t("settings.voice.layered.title")}
+            description={t("settings.voice.layered.description")}
+          />
+          <SwitchField
+            data-settings-row="settings.voice.geminiLive.title"
+            checked={speech().settings?.geminiLive ?? false}
+            disabled={!speech().settings}
+            onChange={(checked) => props.store.setGeminiLive(checked)}
+            label={t("settings.voice.geminiLive.title")}
+            description={t("settings.voice.geminiLive.description")}
+          />
+          <Show when={geminiLiveKeyKnown()}>
+            <VoiceKeyRow
+              providerName={GEMINI_LIVE_PROVIDER_NAME}
+              saved={props.store.state.geminiLiveKey === true}
+              onSave={(key) => props.store.saveGeminiLiveKey(key)}
+              onRemove={() => void props.store.removeGeminiLiveKey()}
+            />
+          </Show>
+        </ItemGroup>
+      </SettingsSection>
+
+      <SettingsSection data-settings-row="settings.voice.server.section" title={t("settings.voice.server.section")}>
+        <ItemGroup class="settings-modal-card">
+          <Show
+            when={server()}
+            fallback={
+              <Item class="settings-modal-row">
+                <ItemContent>
+                  <ItemTitle>{t("settings.voice.server.title")}</ItemTitle>
+                  <ItemDescription>{t("settings.voice.server.notSetUp")}</ItemDescription>
+                </ItemContent>
+                <ItemActions>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    type="button"
+                    onClick={() =>
+                      setPanel((current) => {
+                        current.server = true;
+                      })
+                    }
+                  >
+                    {t("settings.voice.server.setUp")}
+                  </Button>
+                </ItemActions>
+              </Item>
+            }
+          >
+            {(saved) => (
+              <Item class="settings-modal-row">
+                <ItemContent>
+                  <ItemTitle>{serverAddressHost(saved().address)}</ItemTitle>
+                  <Show when={!serverDictates() && !serverSpeaks()}>
+                    <ItemDescription>{t("settings.voice.server.notInUse")}</ItemDescription>
+                  </Show>
+                  <Show when={serverDictates()}>
+                    <ItemDescription>
+                      {t("settings.voice.server.dictationSummary", {
+                        model: shortVoiceServerModel(saved().routes.transcriptionModel),
+                      })}
+                    </ItemDescription>
+                  </Show>
+                  <Show when={serverSpeaks()}>
+                    <ItemDescription>
+                      {t("settings.voice.server.speechSummary", {
+                        model: shortVoiceServerModel(saved().routes.speechModel),
+                        voice: saved().routes.voice ?? "",
+                      })}
+                    </ItemDescription>
+                  </Show>
+                </ItemContent>
+                <ItemActions>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    type="button"
+                    onClick={() =>
+                      setPanel((current) => {
+                        current.server = true;
+                      })
+                    }
+                  >
+                    {t("common.edit")}
+                  </Button>
+                  <Button variant="ghost" size="sm" type="button" onClick={() => void props.store.saveServer(null)}>
+                    {t("common.remove")}
+                  </Button>
+                </ItemActions>
+              </Item>
+            )}
+          </Show>
+        </ItemGroup>
+      </SettingsSection>
+
+      <Show when={panel.sheet === "listen"}>
+        <VoiceModelSheet<VoiceModelId>
+          kind="listen"
+          models={listenModels()}
+          languages={preferredLanguages()}
+          state={listenState}
+          onUse={(id) => {
+            props.store.useModel(id);
+            closeSheet();
+          }}
+          onDownload={(id) => props.store.download(id)}
+          onCancel={(id) => props.store.cancel(id)}
+          onRemove={(id) => props.store.remove(id)}
+          onEditLanguages={() =>
+            setPanel((current) => {
+              current.languages = true;
+            })
+          }
+          onClose={closeSheet}
+        />
+      </Show>
+      <Show when={panel.sheet === "speak"}>
+        <VoiceModelSheet<SpeechModelId>
+          kind="speak"
+          models={SPEAK_MODELS}
+          languages={preferredLanguages()}
+          recommendedId={recommendedSpeechModelId()}
+          state={speakState}
+          onUse={(id) => {
+            props.store.setSpeechModel(id);
+            closeSheet();
+          }}
+          onDownload={(id) => {
+            if (isLocalSpeechModelId(id)) props.store.downloadSpeech(id);
+          }}
+          onCancel={(id) => {
+            if (isLocalSpeechModelId(id)) props.store.cancelSpeech(id);
+          }}
+          onRemove={(id) => {
+            if (isLocalSpeechModelId(id)) props.store.removeSpeech(id);
+          }}
+          onEditLanguages={() =>
+            setPanel((current) => {
+              current.languages = true;
+            })
+          }
+          onClose={closeSheet}
+        />
+      </Show>
+      <Show when={panel.languages}>
+        <VoiceLanguagesDialog
+          chosen={chosenLanguages()}
+          canBeAutomatic={canBeAutomatic()}
+          tinyAsr={tinyAsrControls()}
+          onChange={(languages) => props.store.setPreferredLanguages(languages)}
+          onClose={() =>
+            setPanel((current) => {
+              current.languages = false;
+            })
+          }
+        />
+      </Show>
+      <ModelDownloadToasts downloads={downloads()} running={running()} onCancel={cancelDownload} />
+      <Show when={panel.server}>
+        <VoiceServerDialog
+          saved={server()}
+          probe={props.store.probeServer}
+          onSave={props.store.saveServer}
+          onClose={() =>
+            setPanel((current) => {
+              current.server = false;
+            })
+          }
+        />
+      </Show>
+    </>
+  );
+}

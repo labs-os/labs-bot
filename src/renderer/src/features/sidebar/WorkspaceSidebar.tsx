@@ -1,0 +1,544 @@
+import { type ChatWindowTarget, LOCAL_SERVER_ID } from "@openbot/contracts/ipc";
+import { AGENT_DELETE_PROVIDER_HISTORY_CAPABILITY } from "@openbot/contracts/team-protocol/agent-delete-provider-history-v1";
+import { AGENT_NOTIFICATION_LEVELS_CAPABILITY } from "@openbot/contracts/team-protocol/agent-notification-levels-v1";
+import { CONVERSATION_UNREAD_FROM_CAPABILITY } from "@openbot/contracts/team-protocol/conversation-unread-from-v1";
+import { AGENT_HIDDEN_CAPABILITY } from "@openbot/contracts/team-protocol/current";
+import { SIDEBAR_FOLDER_PINS_CAPABILITY } from "@openbot/contracts/team-protocol/sidebar-pins-v1";
+import { MAIN_THREAD_ID } from "@openbot/ui/features/conversation/threads/thread-types";
+import { Sidebar } from "@openbot/ui/features/sidebar/Sidebar";
+import { sidebarAgentJumpOrder, sidebarAgentOrder } from "@openbot/ui/features/sidebar/sidebar-agent-order";
+import { sidebarChannelWaits } from "@openbot/ui/features/sidebar/sidebar-agent-states";
+import type { SidebarOpenRequest } from "@openbot/ui/features/sidebar/sidebar-open-requests";
+import type { SidebarPrimaryAgent } from "@openbot/ui/features/sidebar/sidebar-types";
+import { teamMemberName } from "@openbot/ui/features/team/TeamPersonAvatar";
+import { useText } from "@openbot/ui/text";
+import { createMemo, createSignal, onSettled } from "solid-js";
+import { actionToast } from "../../action-toast";
+import { appPort } from "../../app-port";
+import { type ChatHistoryEntry, chatHistoryKeys } from "../../chat-history";
+import { useLayout } from "../../layout";
+import { DirectConversation } from "../../lazy-views";
+import { chatLinkAddress } from "../../link-source-preference";
+import { useNavigation } from "../../navigation";
+import { usePlatform } from "../../platform";
+import { deviceSendShortcut } from "../../send-shortcut-preference";
+import { useTurns } from "../../turns";
+import { turnsPort } from "../../turns-port";
+import { useAuth } from "../account/account-context";
+import { useAgentTasks } from "../agent-tasks/agent-tasks-context";
+import { serverAgentTemplatePublishCalls } from "../agent-templates/agent-templates-port";
+import { createPublishAgent } from "../agent-templates/PublishAgent";
+import { useAgentThreads } from "../agent-threads/agent-threads-context";
+import { sidebarAgentThreads } from "../agent-threads/sidebar-agent-threads";
+import { useAgentActions } from "../agents/agent-actions";
+import { createAgentActivity } from "../agents/agent-activity";
+import {
+  createMissingThreadListLoading,
+  createNewestThreadLoading,
+  createSideThreadWaitLoading,
+  sideThreadToOpen,
+  threadIdsOnScreen,
+  threadToOpenFromShownRow,
+  threadWaitsOf,
+} from "../agents/agent-thread-attention";
+import { useAgents } from "../agents/agents-context";
+import { sidebarChannelThreads, waitingChannelThread, withThreadActivity } from "../channels/channel-threads";
+import { useChannels, useChannelThreadTabs } from "../channels/channels-context";
+import { useDesktopChatLinks } from "../chat-links/desktop-chat-links";
+import { useConversation } from "../conversation/conversation-context";
+import { useConversationController } from "../conversation/conversation-controller-context";
+import { useDesktopMediaApproval } from "../conversation/desktop-media-approval";
+import { useDirectMessages } from "../conversation/direct-messages-context";
+import { useSetup } from "../onboarding/onboarding-context";
+import { useServerActions } from "../servers/server-actions";
+import { serverCanAdminister, serverRoleCanAdminister } from "../servers/server-capabilities";
+import { useServerScope } from "../servers/server-scope";
+import { useServerSettings } from "../servers/server-settings";
+import { serverUpdateBadge, showServerUpdate } from "../servers/server-update-flow";
+import { useServers } from "../servers/servers-context";
+import { useSettings } from "../settings/settings-context";
+import { usePresence } from "../team/team-context";
+import { SidebarUpdateIsland } from "../updates/SidebarUpdateIsland";
+import { useWindowPage } from "../window/window-page-context";
+import { createNeighborAgentShortcuts, createNumberedShortcuts } from "../window/workspace-shortcuts";
+import { useWrapped } from "../wrapped/wrapped-context";
+import { DevWorktreeLabel } from "./DevWorktreeLabel";
+import { createOpenRequests, type OpenAnswerDrafts } from "./open-requests";
+import { createSidebarAlertCards, SidebarAlertCards } from "./SidebarAlertCards";
+import { SidebarPromoSlot } from "./SidebarPromoSlot";
+import { ServerUpgradeOffer } from "./server-upgrade-offer";
+import { useSidebar } from "./sidebar-context";
+
+export function WorkspaceSidebar(props: {
+  peopleEnabled: boolean;
+  primaryAgent?: SidebarPrimaryAgent | undefined;
+  answerDrafts: OpenAnswerDrafts;
+}) {
+  const { t, errorMessage } = useText();
+  const layout = useLayout();
+  const platform = usePlatform();
+  const channels = useChannels();
+  const channelThreadTabs = useChannelThreadTabs();
+  const windowPage = useWindowPage();
+  const serverScope = useServerScope();
+  const { activeServer, activeServerId, activeServerSupportsCapability } = useServers();
+  const chatLinks = useDesktopChatLinks();
+  const publishAgent = createPublishAgent(
+    (url) => void appPort().openUrl(url),
+    () => serverAgentTemplatePublishCalls(activeServer()),
+  );
+  const publishAllowed = () => !platform.landingPreview && serverCanAdminister(activeServer(), "agent-publish-v1");
+  const publishAgentHandler = () => (publishAllowed() ? publishAgent.open : undefined);
+  const [chatWindows, setChatWindows] = createSignal<ChatWindowTarget[]>([]);
+  onSettled(() => {
+    const unsubscribe = appPort().onChatWindows(setChatWindows);
+    void appPort()
+      .getChatWindows()
+      .then(setChatWindows)
+      .catch(() => undefined);
+    return unsubscribe;
+  });
+  const windowAgentIds = createMemo(
+    () => new Set(chatWindows().flatMap((target) => (target.serverId === activeServerId() ? [target.agentId] : []))),
+  );
+  const { openServerSettings, serverSettingsOpen } = useServerSettings();
+  const serverActions = useServerActions();
+  const { openMobileInstall, setSkillsMarketplaceOpen } = useSettings();
+  const {
+    agentList,
+    agentListConnecting,
+    agentListDisconnected,
+    agentListSettled,
+    activeAgent,
+    agentSetupDraft,
+    duplicatingAgentIds,
+    openAgentSetup,
+    userHiddenAgents,
+    userHiddenAgentIds,
+    userPausedAgentIds,
+    userHiddenAgentsWork,
+    mutedAgentIds,
+  } = useAgents();
+  const {
+    editAgent,
+    duplicateAgent,
+    duplicateSection,
+    duplicatingSectionIds,
+    deleteAgent,
+    setAgentHiddenByUser,
+    setAgentMuted,
+  } = useAgentActions();
+  const muteSupported = () => activeServerSupportsCapability(AGENT_NOTIFICATION_LEVELS_CAPABILITY);
+  const hideAllowed = () =>
+    activeServerSupportsCapability(AGENT_HIDDEN_CAPABILITY) && serverRoleCanAdminister(activeServer());
+  const { workingAgentIds, pendingPrompts, approvals, answerPromptRequest, respondToApprovalRequest, wholeApproval } =
+    useTurns();
+  const mediaApproval = useDesktopMediaApproval();
+  const { agentUnreadReplies, markAgentChatRead, markAgentChatUnread, markAllAgentMessagesRead } = useConversation();
+  const { directPeople, teamPresence } = usePresence();
+  const { activeDirectMember, activeDirectMemberId, directThreads } = useDirectMessages();
+  const { selectAgent, selectDirectMember, openSearchFromSidebar, chatHistory } = useNavigation();
+  const agentTasks = useAgentTasks();
+  const agentThreads = useAgentThreads();
+  const conversationController = useConversationController();
+  const unreadAgentIds = createMemo(
+    () => new Set(agentList().flatMap((agent) => ((agentUnreadReplies()[agent.id] ?? 0) > 0 ? [agent.id] : []))),
+  );
+  const newAgentThread = () =>
+    agentTasks.available() && !platform.secondaryWindow
+      ? (agentId: string) => {
+          if (selectAgent(agentId)) agentThreads.startNew(agentId);
+        }
+      : undefined;
+  const backTarget = (): { name: string } | null => {
+    const pageBack = chatHistory.pageBack();
+    if (pageBack) return { name: pageBack.name };
+    return chatName(chatHistory.chatUnderPage() ?? chatHistory.previous());
+  };
+  const chatName = (entry: ChatHistoryEntry | undefined): { name: string } | null => {
+    if (!entry) return null;
+    if (entry.kind === "agent") return { name: agentList().find((agent) => agent.id === entry.id)?.name ?? "" };
+    if (entry.kind === "channel") {
+      const channelId = channels.parentOf(entry.id) ?? entry.id;
+      return { name: channels.state.channels.find((channel) => channel.id === channelId)?.name ?? "" };
+    }
+    const member = directPeople().find((person) => person.id === entry.id);
+    return { name: member ? teamMemberName(member) : "" };
+  };
+  const {
+    sidebarLayout,
+    collapsedSidebarSectionIds,
+    mutateSidebarLayout,
+    toggleSidebarSection,
+    sidebarTabIds,
+    setSidebarTabIds,
+    pinnedSidebarItems,
+    folderPinnedSidebarItems,
+    sidebarPeopleOrder,
+    pinSidebarItem,
+    unpinSidebarItem,
+    pinSidebarItemInFolder,
+    unpinSidebarItemFromFolder,
+    reorderPinnedSidebarItems,
+    reorderSidebarPeople,
+  } = useSidebar();
+  const folderPinsSupported = () => activeServerSupportsCapability(SIDEBAR_FOLDER_PINS_CAPABILITY);
+  const orderedAgents = createMemo(() =>
+    sidebarAgentOrder(agentList(), {
+      layout: sidebarLayout(),
+      pinnedItems: pinnedSidebarItems(),
+      folderPinnedItems: folderPinnedSidebarItems(),
+      hiddenAgentIds: userHiddenAgentIds(),
+    }).filter((agent) => !userHiddenAgentIds().has(agent.id)),
+  );
+  const { centralAuth } = useAuth();
+  const wrapped = useWrapped();
+  const setup = useSetup();
+  const firstChatOpen = () => {
+    const target = setup.firstChat();
+    const auth = centralAuth();
+    if (target?.serverId !== activeServerId() || auth.status !== "signed_in" || auth.user.id !== target.accountId)
+      return false;
+    return !agentListSettled() || agentList().some((agent) => agent.id === target.agentId);
+  };
+  const alertCards = createSidebarAlertCards(activeServer, serverSettingsOpen);
+  const promoBlocked = () =>
+    platform.landingPreview ||
+    platform.secondaryWindow ||
+    alertCards.shown() ||
+    firstChatOpen() ||
+    agentList().length === 0;
+  const mobileConnectAvailable = () =>
+    serverActions.allServers().some((server) => server.kind === "local" || server.mobileConnectAvailable);
+  const readPromoStats = (serverId: string) =>
+    serverId === LOCAL_SERVER_ID ? appPort().getSentMessageStats() : appPort().agent.getMemberMessageStats(serverId);
+  const promoReadStats = () => (platform.landingPreview ? undefined : readPromoStats);
+
+  const sidebarChannels = () =>
+    !channels.state.listed && (!serverScope.loaded() || channels.supported()) && serverScope.frameChannels().length > 0
+      ? serverScope.frameChannels()
+      : channels.supported()
+        ? channels.state.channels
+        : [];
+  const visibleChannels = createMemo(() =>
+    withThreadActivity(
+      sidebarChannels().filter((channel) => !channel.archived),
+      platform.secondaryWindow ? [] : channels.state.threads,
+    ),
+  );
+
+  const { agentStates: sidebarAgentStates, agentMoods } = createAgentActivity();
+
+  const waits = createMemo(() => threadWaitsOf(pendingPrompts(), approvals()));
+  createSideThreadWaitLoading({ tasks: () => agentTasks, agents: agentList, waits });
+  createNewestThreadLoading({ tasks: () => agentTasks, agents: agentList });
+  createMissingThreadListLoading({
+    tasks: () => agentTasks,
+    agentIds: () => {
+      const working = new Set(workingAgentIds());
+      return agentList().flatMap((agent) => (working.has(agent.id) ? [agent.id] : []));
+    },
+  });
+  const channelWaits = createMemo(() => sidebarChannelWaits({ channels: visibleChannels(), ...waits() }));
+  const activeServerReachable = () => {
+    const server = activeServer();
+    return server?.kind !== "remote" || server.state === "online";
+  };
+  const openRequests = createOpenRequests({
+    serverId: () => (activeServerReachable() ? activeServerId() : undefined),
+    waits,
+    agents: agentList,
+    channels: visibleChannels,
+    channelThreads: () => channels.state.threads,
+    tasksOf: (agentId) => agentTasks.snapshot(agentId)?.tasks ?? [],
+    canAnswer: (agentId) => activeServerReachable() && agentThreads.canChat(agentId),
+    readTimes: (serverId) => turnsPort().agent.listOpenRequestTimes(serverId),
+  });
+  const showAnswerFailure = (error: unknown) =>
+    void actionToast.error(errorMessage(error, t("uiBlock.error.answerFailed")));
+  const openRequestChat = (request: SidebarOpenRequest) => {
+    const place = openRequests.placeOf(request);
+    if (place?.kind === "channel") void channels.open(place.channelId);
+    else void selectAgent(request.agent.id, place?.taskId ?? MAIN_THREAD_ID);
+  };
+  const activeAgentId = () => (activeDirectMember() || channels.state.selectedId ? "" : (activeAgent()?.id ?? ""));
+  const agentChatShown = (agentId: string) => agentId === activeAgentId() && !windowPage.conversationCovered();
+  const openAgent = (agentId: string) =>
+    selectAgent(
+      agentId,
+      agentChatShown(agentId)
+        ? MAIN_THREAD_ID
+        : sideThreadToOpen(
+            agentTasks,
+            agentList().find((agent) => agent.id === agentId),
+            waits(),
+            sidebarAgentStates()[agentId],
+          )?.id,
+    );
+  const openAgentFromRow = (agentId: string) => {
+    const threadId = agentChatShown(agentId)
+      ? threadToOpenFromShownRow(
+          agentTasks,
+          activeAgent(),
+          waits(),
+          sidebarAgentStates()[agentId],
+          threadIdsOnScreen(agentId, agentThreads, conversationController),
+        )
+      : undefined;
+    if (threadId) selectAgent(agentId, threadId);
+    else openAgent(agentId);
+  };
+  const channelThreadsInput = { channels, tabs: channelThreadTabs, waits };
+  const channelThreads = createMemo(() =>
+    platform.secondaryWindow
+      ? undefined
+      : sidebarChannelThreads({ ...channelThreadsInput, activeChannelId: channels.openChannelId }),
+  );
+  const openChannel = (channelId: string) => {
+    const shown = channels.openChannelId() === channelId;
+    const waiting = shown || !channelThreads() ? undefined : waitingChannelThread(channelThreadsInput, channelId);
+    void channels.open(waiting ?? channelId);
+  };
+  const agentJumpOrder = () =>
+    sidebarAgentJumpOrder(orderedAgents(), {
+      layout: sidebarLayout(),
+      pinnedItems: pinnedSidebarItems(),
+      collapsedSectionIds: collapsedSidebarSectionIds(),
+    });
+  createNumberedShortcuts("switchAgent", (index) => {
+    if (platform.landingPreview || !platform.appInfo()) return false;
+    const agentId = agentJumpOrder()[index];
+    if (!agentId) return false;
+    openAgent(agentId);
+    return true;
+  });
+  createNeighborAgentShortcuts({
+    order: agentJumpOrder,
+    activeId: activeAgentId,
+    open: openAgent,
+    enabled: () => !platform.landingPreview && Boolean(platform.appInfo()),
+  });
+  const sideThreads = createMemo(() =>
+    platform.secondaryWindow
+      ? undefined
+      : sidebarAgentThreads({
+          tasks: agentTasks,
+          tabs: agentThreads,
+          activeAgentId,
+          waits,
+          openThread: (agentId, threadId) => void selectAgent(agentId, threadId),
+          onNew: newAgentThread(),
+        }),
+  );
+
+  return (
+    <>
+      <Sidebar
+        providerHistoryDeleted={activeServerSupportsCapability(AGENT_DELETE_PROVIDER_HISTORY_CAPABILITY)}
+        channels={visibleChannels()}
+        deletedChannels={sidebarChannels().filter((channel) => channel.archived)}
+        activeChannelId={channels.openChannelId()}
+        onSelectChannel={openChannel}
+        onEditChannel={(id) => void channels.editChannel(id)}
+        onDeleteChannel={channels.deletionSupported() ? channels.remove : undefined}
+        onRestoreChannel={channels.deletionSupported() ? channels.restore : undefined}
+        showingArchivedChannels={channels.supported() && channels.state.archived}
+        onToggleArchivedChannels={channels.supported() ? channels.toggleArchived : undefined}
+        onCreateChannel={channels.supported() ? channels.create : undefined}
+        onMarkAllRead={() => {
+          void markAllAgentMessagesRead();
+          void channels.markAllRead();
+        }}
+        hasUnread={
+          agentList().some(
+            (agent) => !userPausedAgentIds().has(agent.id) && (agentUnreadReplies()[agent.id] ?? 0) > 0,
+          ) || channels.hasUnread()
+        }
+        serverName={activeServer()?.name ?? t("sidebar.topbar.localServer")}
+        onOpenServerSettings={(trigger) => {
+          const server = activeServer();
+          if (server) openServerSettings(server.id, trigger);
+        }}
+        chatHistory={{
+          back: backTarget(),
+          forward: chatName(chatHistory.next()),
+          keys: chatHistoryKeys(t),
+          onBack: chatHistory.goBack,
+          onForward: chatHistory.goForward,
+        }}
+        serverUpdate={(() => {
+          const server = activeServer();
+          const badge = server ? serverUpdateBadge(server.id) : null;
+          return server && badge ? { ...badge, onOpen: () => void showServerUpdate(server.id) } : undefined;
+        })()}
+        topbarDetail={<DevWorktreeLabel />}
+        serverMenu={
+          platform.appInfo()
+            ? {
+                servers: serverActions.orderedServers(),
+                view: layout.serverView(),
+                onViewChange: layout.setServerView,
+                onSelect: serverActions.select,
+                onAdd: serverActions.add,
+                onCreateLocal: serverActions.addMenuCreateLocal(),
+                onInstallServer: serverActions.addMenuInstallServer(),
+                addCreatesServer: serverActions.addCreatesServer(),
+                hiddenServers: serverActions.hiddenServers(),
+                credits: windowPage.creditsMenu(),
+                wrapped: wrapped.entry(),
+                ...serverActions.callbacks,
+              }
+            : undefined
+        }
+        agents={agentList()}
+        activeAgentId={activeAgentId()}
+        showPeople={props.peopleEnabled}
+        people={directPeople()}
+        directThreads={directThreads()}
+        activeDirectMemberId={activeDirectMemberId()}
+        agentStates={sidebarAgentStates()}
+        channelWaits={channelWaits()}
+        openRequests={
+          platform.secondaryWindow || platform.landingPreview
+            ? undefined
+            : {
+                items: openRequests.items(),
+                answerDraft: props.answerDrafts,
+                media: mediaApproval,
+                wholeApproval,
+                sendShortcut: deviceSendShortcut(platform.appInfo()?.platform),
+                onAnswer: (request, answers) =>
+                  answerPromptRequest(
+                    request.agent.id,
+                    request.threadId,
+                    request.requestId,
+                    answers,
+                    showAnswerFailure,
+                  ),
+                onRespond: (request, decision) =>
+                  respondToApprovalRequest(request.agent.id, request.requestId, decision, {
+                    onError: showAnswerFailure,
+                  }),
+                onOpen: openRequestChat,
+                onOpenLink: (url) => void appPort().openUrl(chatLinkAddress(url)),
+              }
+        }
+        channelPreviewsPending={!channels.state.listed}
+        agentMoods={agentMoods()}
+        layout={sidebarLayout()}
+        layoutMutable={activeServerSupportsCapability("sidebar-layout")}
+        chatOrder={layout.sidebarChatOrder()}
+        onChatOrderChange={layout.setSidebarChatOrder}
+        tabIds={sidebarTabIds()}
+        onTabIdsChange={setSidebarTabIds}
+        foldersSupported={activeServerSupportsCapability("sidebar-folders-v1")}
+        collapsedSectionIds={collapsedSidebarSectionIds()}
+        onMutateLayout={mutateSidebarLayout}
+        sectionDuplicateSupported={
+          activeServerSupportsCapability("agent-duplication") && activeServerSupportsCapability("sidebar-layout")
+        }
+        duplicatingSectionIds={duplicatingSectionIds()}
+        onDuplicateSection={duplicateSection}
+        onToggleSection={toggleSidebarSection}
+        pinnedItems={pinnedSidebarItems()}
+        peopleOrder={sidebarPeopleOrder()}
+        onPin={pinSidebarItem}
+        onUnpin={unpinSidebarItem}
+        folderPinnedItems={folderPinnedSidebarItems()}
+        onFolderPin={folderPinsSupported() ? pinSidebarItemInFolder : undefined}
+        onFolderUnpin={folderPinsSupported() ? unpinSidebarItemFromFolder : undefined}
+        onReorderPinned={reorderPinnedSidebarItems}
+        onReorderPeople={reorderSidebarPeople}
+        onSelectAgent={openAgentFromRow}
+        onSelectPerson={(memberId) => void selectDirectMember(memberId)}
+        onPreloadDirectConversation={props.peopleEnabled ? () => void DirectConversation.preload() : undefined}
+        onCreateAgent={() => {
+          channels.close();
+          openAgentSetup();
+        }}
+        onEditAgent={editAgent}
+        duplicateSupported={activeServerSupportsCapability("agent-duplication")}
+        duplicatingAgentIds={duplicatingAgentIds()}
+        onDuplicateAgent={duplicateAgent}
+        onPublishAgent={publishAgentHandler()}
+        onDeleteAgent={deleteAgent}
+        userHiddenAgents={userHiddenAgents()}
+        userHiddenAgentsWork={userHiddenAgentsWork()}
+        unreadAgentIds={unreadAgentIds()}
+        onMarkAgentRead={(agentId) => void markAgentChatRead(agentId)}
+        onMarkAgentUnread={
+          activeServerSupportsCapability(CONVERSATION_UNREAD_FROM_CAPABILITY)
+            ? (agentId) => void markAgentChatUnread(agentId)
+            : undefined
+        }
+        mutedAgentIds={muteSupported() ? mutedAgentIds() : undefined}
+        onSetAgentMuted={muteSupported() ? (agentId, muted) => void setAgentMuted(agentId, muted) : undefined}
+        primaryAgent={props.primaryAgent}
+        onHideAgent={hideAllowed() ? (agentId) => void setAgentHiddenByUser(agentId, true) : undefined}
+        onRestoreAgent={hideAllowed() ? (agentId) => void setAgentHiddenByUser(agentId, false) : undefined}
+        onNewAgentThread={newAgentThread()}
+        agentThreads={sideThreads()}
+        channelThreads={channelThreads()}
+        chatLinks={platform.landingPreview ? undefined : chatLinks()}
+        onOpenAgentWindow={
+          platform.landingPreview
+            ? undefined
+            : (agentId) => void appPort().openChatWindow({ serverId: activeServerId(), agentId })
+        }
+        windowAgentIds={windowAgentIds()}
+        compact={layout.leftPanelCompact()}
+        onExpand={layout.expandSidebar}
+        onCollapse={() => layout.setSidebarClosed(true)}
+        onOpenSearch={openSearchFromSidebar}
+        footer={
+          <>
+            <SidebarAlertCards
+              cards={alertCards}
+              serverName={activeServer()?.name ?? ""}
+              members={teamPresence().members}
+              onOpenStorage={(serverId) => openServerSettings(serverId, null, "storage")}
+            />
+            <SidebarPromoSlot
+              surface="desktop"
+              serverId={activeServerId()}
+              agents={orderedAgents()}
+              signedIn={centralAuth().status === "signed_in"}
+              mobileConnectAvailable={mobileConnectAvailable()}
+              blocked={promoBlocked()}
+              wrapped={wrapped}
+              readStats={promoReadStats()}
+              openExternal={(destination) => void appPort().openExternal(destination)}
+              openMobileInstall={(phone) => openMobileInstall(phone)}
+            />
+            <SidebarUpdateIsland />
+          </>
+        }
+        onOpenMarketplace={() => setSkillsMarketplaceOpen(true)}
+        agentsConnecting={agentListConnecting()}
+        agentsDisconnected={agentListDisconnected()}
+        emptyAction={
+          agentList().length === 0 && agentListSettled()
+            ? {
+                label: t("sidebar.empty.firstAgent"),
+                avatarSeed: agentSetupDraft().avatarSeed,
+                avatarHue: agentSetupDraft().avatarHue,
+                avatarColor: agentSetupDraft().avatarColor ?? null,
+                onSelect: () => {
+                  channels.close();
+                  openAgentSetup();
+                },
+              }
+            : undefined
+        }
+      />
+      {publishAgent.dialog()}
+      <ServerUpgradeOffer
+        billing={appPort().billing}
+        card={alertCards.storageCard.card()}
+        server={activeServer()}
+        blocked={serverSettingsOpen()}
+        onFreeUpSpace={(serverId) => openServerSettings(serverId, null, "storage")}
+      />
+    </>
+  );
+}

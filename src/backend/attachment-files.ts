@@ -1,0 +1,1065 @@
+import { createHash, randomUUID, webcrypto } from "node:crypto";
+import { type BigIntStats, constants, realpath as realpathByPathParts } from "node:fs";
+import {
+  chmod,
+  copyFile,
+  type FileHandle,
+  link,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
+import { basename, dirname, extname, isAbsolute, join, relative } from "node:path";
+import { attachmentMimeTypeForName, isSupportedAttachmentName } from "@openbot/contracts/attachment-files";
+import { ATTACHMENT_LIMITS, INPUT_LIMITS } from "@openbot/contracts/input-limits";
+import type {
+  AttachmentDataInput,
+  AttachmentKind,
+  AttachmentPreviewKind,
+  AttachmentSummary,
+  QueueDelivery,
+} from "@openbot/contracts/ipc";
+import { isDynamicRecord } from "@openbot/contracts/runtime-values";
+import { sourceText } from "@openbot/i18n/source";
+import { Effect, Option, Result, Schema } from "effect";
+import { isHeldTargetError } from "./atomic-json-file";
+import { type AttachmentOperationError, attachmentCall, attachmentFailure } from "./attachment-effects";
+import { errorCode } from "./database/database-rows";
+import { sha256File } from "./file-hash";
+import { ImageSizeMemory } from "./image-header-size";
+import { isWithin, isWrittenWithin } from "./workspace-paths";
+
+const MAX_ATTACHMENTS = INPUT_LIMITS.attachments;
+const MAX_FILE_BYTES = ATTACHMENT_LIMITS.fileBytes;
+const MAX_TOTAL_BYTES = ATTACHMENT_LIMITS.totalBytes;
+const TRANSFER_MANIFEST_FILE = ".openbot-transfer.json";
+const TRANSFER_MANIFEST_BYTES = 256 * 1024;
+const HELD_FILE_WAITS_MS: readonly number[] = [10, 50, 100, 250, 500, 1000, 1000];
+
+export interface StoredAttachment extends AttachmentSummary {
+  path: string;
+  sha256: string;
+  deletedAt?: string;
+}
+
+export type AttachmentTransferSource = string | Pick<StoredAttachment, "path" | "name">;
+
+export interface StoredGeneratedAttachment extends StoredAttachment {
+  ownerAgentId?: string;
+  ownerThreadId?: string | null;
+}
+
+export interface StoredDraft extends StoredAttachment {
+  ownerEditId?: string | undefined;
+  preserveOnRestart?: boolean | undefined;
+  createdAt: string;
+}
+
+interface TransferManifest {
+  version: 2;
+  kind: "message-transfer" | "generated-attachment";
+  transferId?: string;
+  messageId?: string;
+  generatedAttachmentId?: string;
+  sender?: QueueDelivery["sender"];
+  recipientAgentIds?: string[];
+  ownerAgentId?: string;
+  ownerThreadId?: string | null;
+  createdAt: string;
+  attachments: Array<{
+    id: string;
+    name: string;
+    relativePath: string;
+    size: number;
+    kind: AttachmentKind;
+    mimeType: string;
+    previewKind: AttachmentPreviewKind;
+    sha256: string;
+  }>;
+}
+
+export interface ExportedAttachmentFile {
+  sourcePath: string;
+  relativePath: string;
+}
+
+export interface GeneratedAttachmentSource {
+  path: string;
+  handle: FileHandle;
+}
+
+export interface AttachmentFilesOptions {
+  userDataPath: string;
+  sharedRoot: string;
+}
+
+export const TRANSFERS_FOLDER = "Transfers";
+const WORKING_COPIES_FOLDER = "Opened";
+
+export class AttachmentFiles {
+  readonly #draftsRoot: string;
+  readonly #transfersRoot: string;
+  readonly #workingCopiesRoot: string;
+  readonly imageSizes = new ImageSizeMemory();
+
+  constructor(options: AttachmentFilesOptions) {
+    this.#draftsRoot = join(options.userDataPath, "attachment-drafts");
+    this.#transfersRoot = join(options.sharedRoot, TRANSFERS_FOLDER);
+    this.#workingCopiesRoot = join(dirname(options.sharedRoot), WORKING_COPIES_FOLDER);
+  }
+
+  readonly initialize = Effect.fn("AttachmentFiles.initialize")(function* (
+    this: AttachmentFiles,
+  ): Effect.fn.Return<void, AttachmentOperationError> {
+    yield* Effect.forEach(
+      [this.#draftsRoot, this.#transfersRoot],
+      (root) => attachmentCall(() => mkdir(root, { recursive: true, mode: 0o700 })).pipe(Effect.uninterruptible),
+      { concurrency: "unbounded" },
+    );
+  }).bind(this);
+
+  readonly resetDrafts = Effect.fn("AttachmentFiles.resetDrafts")(function* (
+    this: AttachmentFiles,
+    retainedIds: string[] = [],
+  ): Effect.fn.Return<void, AttachmentOperationError> {
+    const retained = new Set(retainedIds);
+    const entries = yield* attachmentCall(() => readdir(this.#draftsRoot));
+    yield* Effect.forEach(
+      entries.filter((name) => !retained.has(name)),
+      (name) => this.remove(join(this.#draftsRoot, name)),
+      { concurrency: "unbounded" },
+    );
+  }).bind(this);
+
+  transferRoot(id: string): string {
+    return join(this.#transfersRoot, id);
+  }
+
+  transferRootForPath(path: string): string | null {
+    const candidate = relative(this.#transfersRoot, path);
+    if (!candidate || candidate.startsWith("..") || isAbsolute(candidate)) return null;
+    const segment = candidate.split(/[\\/]/u)[0];
+    return segment && !segment.startsWith(".") ? join(this.#transfersRoot, segment) : null;
+  }
+
+  generatedRootForPath(path: string): string | null {
+    const candidate = relative(this.#transfersRoot, path);
+    if (!candidate || candidate.startsWith("..") || isAbsolute(candidate)) return null;
+    const segments = candidate.split(/[\\/]/u);
+    if (segments[0] !== "generated" || !segments[1] || segments[1].startsWith(".")) return null;
+    return join(this.#transfersRoot, "generated", segments[1]);
+  }
+
+  managedTransferFile(path: string): Effect.Effect<string | null, AttachmentOperationError> {
+    return Effect.gen({ self: this }, function* () {
+      const [root, candidate] = yield* attachmentCall(() =>
+        Promise.all([realpath(this.#transfersRoot), realpath(path)]),
+      );
+      if (!isWithin(root, candidate)) return null;
+      return (yield* attachmentCall(() => lstat(candidate))).isFile() ? candidate : null;
+    }).pipe(
+      Effect.catch(() => Effect.succeed(null)),
+      Effect.withSpan("AttachmentFiles.managedTransferFile"),
+    );
+  }
+
+  readonly #savedName = Effect.fn("AttachmentFiles.savedName")(function* (
+    this: AttachmentFiles,
+    path: string,
+  ): Effect.fn.Return<string> {
+    const stored = basename(path);
+    return yield* attachmentCall(async () => {
+      const roots = [this.#transfersRoot, join(this.#transfersRoot, "generated")];
+      const realRoots = await Promise.all(roots.map((root) => realpath(root).catch(() => root)));
+      if (![...roots, ...realRoots].some((root) => isWithin(root, path))) return stored;
+      return (await savedNameBeside(path)) ?? stored;
+    }).pipe(Effect.orElseSucceed(() => stored));
+  }).bind(this);
+
+  readonly remove = Effect.fn("AttachmentFiles.remove")(function* (
+    this: AttachmentFiles,
+    path: string,
+  ): Effect.fn.Return<void, AttachmentOperationError> {
+    yield* attachmentCall(() => rm(path, { recursive: true, force: true })).pipe(Effect.uninterruptible);
+  }).bind(this);
+
+  readonly removeAttachmentDirectories = Effect.fn("AttachmentFiles.removeAttachmentDirectories")(function* (
+    this: AttachmentFiles,
+    paths: string[],
+  ): Effect.fn.Return<void, AttachmentOperationError> {
+    yield* Effect.forEach(paths, (path) => this.remove(dirname(path)), { concurrency: "unbounded" });
+  }).bind(this);
+
+  readonly discardGenerated = Effect.fn("AttachmentFiles.discardGenerated")(function* (
+    this: AttachmentFiles,
+    attachments: StoredGeneratedAttachment[],
+  ): Effect.fn.Return<void, AttachmentOperationError> {
+    const roots = attachments
+      .map((attachment) => this.generatedRootForPath(attachment.path))
+      .filter((path): path is string => path !== null);
+    yield* Effect.forEach(roots, (path) => Effect.result(this.remove(path)), { concurrency: "unbounded" });
+  }).bind(this);
+
+  resolveDraft(attachment: StoredAttachment) {
+    return resolveManagedAttachmentEffect(this.#draftsRoot, attachment);
+  }
+  resolveTransfer(attachment: StoredAttachment) {
+    return resolveManagedAttachmentEffect(this.#transfersRoot, attachment);
+  }
+
+  readonly openWorkingCopy = Effect.fn("AttachmentFiles.openWorkingCopy")(function* (
+    this: AttachmentFiles,
+    attachment: StoredAttachment,
+  ): Effect.fn.Return<string | null, AttachmentOperationError> {
+    const original = yield* this.resolveTransfer(attachment);
+    if (!original) return null;
+    const target = (yield* this.#workingCopyPath(attachment.path)) ?? (yield* this.#workingCopyPath(original.path));
+    if (!target) return null;
+    yield* createWorkingCopyEffect(original.path, target);
+    return target;
+  }).bind(this);
+
+  readonly removeWithWorkingCopy = Effect.fn("AttachmentFiles.removeWithWorkingCopy")(function* (
+    this: AttachmentFiles,
+    path: string,
+  ): Effect.fn.Return<void, AttachmentOperationError> {
+    const workingCopy = yield* this.#workingCopyPath(path);
+    yield* this.remove(path);
+    if (workingCopy) yield* this.remove(workingCopy);
+  }).bind(this);
+
+  #workingCopyPath(transferPath: string): Effect.Effect<string | null> {
+    return attachmentCall(() => realpath(this.#transfersRoot)).pipe(
+      Effect.orElseSucceed(() => this.#transfersRoot),
+      Effect.map((realRoot) => {
+        const root = [this.#transfersRoot, realRoot].find((candidate) => isWithin(candidate, transferPath));
+        const place = root ? relative(root, transferPath) : "";
+        return place ? join(this.#workingCopiesRoot, place) : null;
+      }),
+    );
+  }
+
+  readonly prepareDrafts = Effect.fn("AttachmentFiles.prepareDrafts")(function* (
+    this: AttachmentFiles,
+    paths: string[],
+    data: AttachmentDataInput[],
+    options: { voiceRecording?: boolean } = {},
+  ): Effect.fn.Return<StoredDraft[], AttachmentOperationError> {
+    if (paths.some((path) => !path || path.length > INPUT_LIMITS.path)) {
+      return yield* attachmentFailure(new Error("An attachment path is invalid."));
+    }
+    if (
+      data.some(
+        (item) => item.name.length > INPUT_LIMITS.attachmentName || item.mimeType.length > INPUT_LIMITS.mimeType,
+      )
+    ) {
+      return yield* attachmentFailure(new Error("Attachment metadata is too long."));
+    }
+
+    const prepared: StoredDraft[] = [];
+    const preparedRoots: string[] = [];
+    let total = 0;
+    let completed = false;
+    return yield* Effect.gen({ self: this }, function* () {
+      try {
+        for (const sourcePath of paths) {
+          const source = yield* inspectSourceEffect(sourcePath);
+          const id = randomUUID();
+          const targetDirectory = join(this.#draftsRoot, id);
+          preparedRoots.push(targetDirectory);
+          const name = sanitizeName(source.path);
+          const targetPath = join(targetDirectory, storageName(name));
+          yield* attachmentCall(() => mkdir(targetDirectory, { recursive: true, mode: 0o700 })).pipe(
+            Effect.uninterruptible,
+          );
+          yield* retryHeldFile(() => copyFile(source.path, targetPath));
+          const copied = yield* repairedCopyEffect(source.path, targetPath, name);
+          if (copied.size === 0 || copied.size > MAX_FILE_BYTES) {
+            yield* attachmentCall(() => rm(targetDirectory, { recursive: true, force: true })).pipe(
+              Effect.uninterruptible,
+            );
+            throw new Error(
+              copied.size === 0
+                ? sourceText("error.attachment.emptyFile", { name })
+                : sourceText("error.attachment.namedFileTooLarge", { name }),
+            );
+          }
+          total += copied.size;
+          if (total > MAX_TOTAL_BYTES) {
+            yield* attachmentCall(() => rm(targetDirectory, { recursive: true, force: true })).pipe(
+              Effect.uninterruptible,
+            );
+            throw new Error(sourceText("error.attachment.totalTooLarge"));
+          }
+          prepared.push({
+            ...attachmentRecord(
+              id,
+              name,
+              copied.size,
+              targetPath,
+              copied.sha256,
+              yield* heifSafeFileMimeType(name, targetPath),
+            ),
+            createdAt: new Date().toISOString(),
+          });
+        }
+        for (const item of data) {
+          const { bytes } = item;
+          const name = sanitizeName(item.name || "pasted-image.png");
+          if (bytes.byteLength === 0) throw new Error(sourceText("error.attachment.emptyFile", { name }));
+          if (bytes.byteLength > MAX_FILE_BYTES) {
+            throw new Error(sourceText("error.attachment.namedFileTooLarge", { name: item.name }));
+          }
+          total += bytes.byteLength;
+          if (total > MAX_TOTAL_BYTES) throw new Error(sourceText("error.attachment.totalTooLarge"));
+          const id = randomUUID();
+          const targetDirectory = join(this.#draftsRoot, id);
+          preparedRoots.push(targetDirectory);
+          const mimeType = heifSafeMimeType(
+            name,
+            bytes,
+            options.voiceRecording || isSupportedAttachmentName(name) ? item.mimeType : undefined,
+          );
+          const targetPath = join(targetDirectory, storageName(name));
+          yield* attachmentCall(() => mkdir(targetDirectory, { recursive: true, mode: 0o700 })).pipe(
+            Effect.uninterruptible,
+          );
+          yield* attachmentCall(() => writeFile(targetPath, bytes, { mode: 0o600 })).pipe(Effect.uninterruptible);
+          const digest =
+            bytes.byteLength >= 4 * 1024 * 1024
+              ? Buffer.from(
+                  yield* attachmentCall(() =>
+                    webcrypto.subtle.digest(
+                      "SHA-256",
+                      bytes.buffer instanceof ArrayBuffer
+                        ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+                        : Buffer.from(bytes),
+                    ),
+                  ),
+                ).toString("hex")
+              : createHash("sha256").update(bytes).digest("hex");
+          prepared.push({
+            ...attachmentRecord(id, name, bytes.byteLength, targetPath, digest, mimeType),
+            createdAt: new Date().toISOString(),
+          });
+        }
+        completed = true;
+        return prepared;
+      } catch (error) {
+        return yield* attachmentFailure(error);
+      }
+    }).pipe(
+      Effect.ensuring(
+        Effect.gen(function* () {
+          if (completed) return;
+          yield* attachmentCall(() =>
+            Promise.all(preparedRoots.map((root) => rm(root, { recursive: true, force: true }))),
+          );
+        }).pipe(Effect.orDie),
+      ),
+    );
+  }).bind(this);
+
+  readonly commitMessageTransfer = Effect.fn("AttachmentFiles.commitMessageTransfer")(function* (
+    this: AttachmentFiles,
+    transferId: string,
+    sender: QueueDelivery["sender"],
+    recipientAgentIds: string[],
+    messageId: string,
+    createdAt: string,
+    sources: readonly AttachmentTransferSource[],
+  ): Effect.fn.Return<StoredAttachment[], AttachmentOperationError> {
+    if (sources.length === 0) return [];
+    const inspected = yield* Effect.forEach(
+      sources,
+      (source) =>
+        Effect.gen({ self: this }, function* () {
+          const { path } = yield* inspectSourceEffect(typeof source === "string" ? source : source.path);
+          return { path, name: sanitizeName(typeof source === "string" ? yield* this.#savedName(path) : source.name) };
+        }),
+      { concurrency: "unbounded" },
+    );
+    const temporaryRoot = join(this.#transfersRoot, `.tmp-${transferId}`);
+    const finalRoot = join(this.#transfersRoot, transferId);
+    const usedNames = new Set<string>();
+    const usedStorageNames = new Set<string>();
+    let completed = false;
+    return yield* Effect.gen({ self: this }, function* () {
+      try {
+        yield* attachmentCall(() => mkdir(temporaryRoot, { recursive: true, mode: 0o700 })).pipe(
+          Effect.uninterruptible,
+        );
+
+        const attachments: StoredAttachment[] = [];
+        let total = 0;
+        for (const source of inspected) {
+          const name = uniqueName(source.name, usedNames);
+          const wantedName = fileNameOutsideAsarArchives(storageName(name));
+          const storedName = yield* attachmentCall(() =>
+            copyTransferFile(source.path, temporaryRoot, wantedName, usedStorageNames),
+          ).pipe(Effect.uninterruptible);
+          const id = randomUUID();
+          const targetPath = join(temporaryRoot, storedName);
+          const copied = yield* repairedCopyEffect(source.path, targetPath, name);
+          if (copied.size > MAX_FILE_BYTES) throw new Error(sourceText("error.attachment.namedFileTooLarge", { name }));
+          total += copied.size;
+          if (total > MAX_TOTAL_BYTES) throw new Error(sourceText("error.attachment.totalTooLarge"));
+          attachments.push(
+            attachmentRecord(
+              id,
+              name,
+              copied.size,
+              join(finalRoot, storedName),
+              copied.sha256,
+              yield* heifSafeFileMimeType(name, targetPath),
+            ),
+          );
+        }
+        yield* writeTransferManifestEffect(temporaryRoot, {
+          version: 2,
+          kind: "message-transfer",
+          transferId,
+          messageId,
+          sender,
+          recipientAgentIds,
+          createdAt,
+          attachments: attachments.map(manifestAttachment),
+        });
+        yield* retryHeldFile(() => rename(temporaryRoot, finalRoot));
+        yield* this.imageSizes.measure(attachments);
+        completed = true;
+        return attachments;
+      } catch (error) {
+        return yield* attachmentFailure(error);
+      }
+    }).pipe(
+      Effect.ensuring(
+        Effect.gen(function* () {
+          if (completed) return;
+          yield* attachmentCall(() => rm(temporaryRoot, { recursive: true, force: true })).pipe(Effect.uninterruptible);
+        }).pipe(Effect.orDie),
+      ),
+    );
+  }).bind(this);
+
+  readonly stageGenerated = Effect.fn("AttachmentFiles.stageGenerated")(function* (
+    this: AttachmentFiles,
+    input: {
+      sources: GeneratedAttachmentSource[];
+      ownerAgentId?: string;
+      ownerThreadId?: string | null;
+    },
+  ): Effect.fn.Return<StoredGeneratedAttachment[], AttachmentOperationError> {
+    if (input.sources.length === 0 || input.sources.length > MAX_ATTACHMENTS) {
+      return yield* attachmentFailure(new Error(sourceText("error.backend.attachBetween", { limit: MAX_ATTACHMENTS })));
+    }
+    const sources = yield* Effect.forEach(
+      input.sources,
+      (source) =>
+        Effect.gen({ self: this }, function* () {
+          const metadata = yield* attachmentCall(() => source.handle.stat());
+          if (!metadata.isFile())
+            return yield* attachmentFailure(
+              new Error(sourceText("error.backend.attachmentNotFile", { path: source.path })),
+            );
+          if (metadata.size > MAX_FILE_BYTES)
+            return yield* attachmentFailure(new Error(`${basename(source.path)} exceeds the 100 MB limit.`));
+          return { ...source, size: metadata.size, savedName: yield* this.#savedName(source.path) };
+        }),
+      { concurrency: "unbounded" },
+    );
+    const total = sources.reduce((sum, source) => sum + source.size, 0);
+    if (total > MAX_TOTAL_BYTES)
+      return yield* attachmentFailure(new Error(sourceText("error.attachment.totalTooLarge")));
+
+    const usedNames = new Set<string>();
+    const entries = sources.map((source) => {
+      const id = randomUUID();
+      const name = uniqueName(sanitizeName(source.savedName), usedNames);
+      const generatedRoot = join(this.#transfersRoot, "generated", id);
+      return {
+        id,
+        name,
+        source,
+        generatedRoot,
+        targetPath: join(generatedRoot, fileNameOutsideAsarArchives(storageName(name))),
+      };
+    });
+
+    let completed = false;
+    return yield* Effect.gen({ self: this }, function* () {
+      try {
+        const attachments: StoredGeneratedAttachment[] = [];
+        let copiedTotal = 0;
+        for (const entry of entries) {
+          yield* attachmentCall(() => mkdir(entry.generatedRoot, { recursive: true, mode: 0o700 })).pipe(
+            Effect.uninterruptible,
+          );
+          const copied = yield* verifiedCopyEffect(
+            entry.source.handle,
+            entry.targetPath,
+            entry.name,
+            MAX_TOTAL_BYTES - copiedTotal,
+          );
+          copiedTotal += copied.size;
+          const attachment: StoredGeneratedAttachment = {
+            ...attachmentRecord(entry.id, entry.name, copied.size, entry.targetPath, copied.sha256),
+            ...(input.ownerAgentId ? { ownerAgentId: input.ownerAgentId } : {}),
+            ...(input.ownerThreadId !== undefined ? { ownerThreadId: input.ownerThreadId } : {}),
+          };
+          yield* writeGeneratedManifestEffect(attachment);
+          attachments.push(attachment);
+        }
+        yield* this.imageSizes.measure(attachments);
+        completed = true;
+        return attachments;
+      } catch (error) {
+        return yield* attachmentFailure(error);
+      }
+    }).pipe(
+      Effect.ensuring(
+        Effect.gen(function* () {
+          if (completed) return;
+          yield* attachmentCall(() =>
+            Promise.allSettled(entries.map((entry) => rm(entry.generatedRoot, { recursive: true, force: true }))),
+          );
+        }).pipe(Effect.orDie),
+      ),
+    );
+  }).bind(this);
+
+  readonly storeGenerated = Effect.fn("AttachmentFiles.storeGenerated")(function* (
+    this: AttachmentFiles,
+    input: {
+      sourcePath?: string;
+      bytes?: Uint8Array;
+      kind?: "image" | "video";
+      name?: string;
+      mimeType?: string;
+      ownerAgentId?: string;
+      ownerThreadId?: string | null;
+    },
+  ): Effect.fn.Return<StoredGeneratedAttachment, AttachmentOperationError> {
+    if ((input.sourcePath === undefined) === (input.bytes === undefined)) {
+      return yield* attachmentFailure(new Error("Provide exactly one generated image source."));
+    }
+
+    const id = randomUUID();
+    const source = input.sourcePath === undefined ? null : yield* inspectSourceEffect(input.sourcePath);
+    const bytes = input.bytes ?? null;
+    const size = source?.size ?? bytes?.byteLength ?? 0;
+    const tooLargeText = sourceText(
+      input.kind === "video" ? "error.backend.generatedVideoTooLarge" : "error.backend.generatedImageTooLarge",
+    );
+    if (size > MAX_FILE_BYTES) return yield* attachmentFailure(new Error(tooLargeText));
+
+    const name = sanitizeName(input.name ?? (source ? basename(source.path) : "generated-image.png"));
+    const generatedRoot = join(this.#transfersRoot, "generated", id);
+    const targetPath = join(generatedRoot, storageName(name));
+    let completed = false;
+    return yield* Effect.gen({ self: this }, function* () {
+      try {
+        yield* attachmentCall(() => mkdir(generatedRoot, { recursive: true, mode: 0o700 })).pipe(
+          Effect.uninterruptible,
+        );
+
+        if (source) yield* attachmentCall(() => copyFile(source.path, targetPath)).pipe(Effect.uninterruptible);
+        else if (bytes)
+          yield* attachmentCall(() => writeFile(targetPath, bytes, { mode: 0o600 })).pipe(Effect.uninterruptible);
+        else throw new Error("Generated image bytes are missing.");
+        const stored = source
+          ? yield* repairedCopyEffect(source.path, targetPath, name)
+          : yield* storedFileEffect(targetPath);
+        if (stored.size > MAX_FILE_BYTES) throw new Error(tooLargeText);
+        const generatedAttachment: StoredGeneratedAttachment = {
+          ...attachmentRecord(id, name, stored.size, targetPath, stored.sha256, input.mimeType),
+          ...(input.ownerAgentId ? { ownerAgentId: input.ownerAgentId } : {}),
+          ...(input.ownerThreadId !== undefined ? { ownerThreadId: input.ownerThreadId } : {}),
+        };
+        yield* writeGeneratedManifestEffect(generatedAttachment);
+        yield* this.imageSizes.measure([generatedAttachment]);
+        completed = true;
+        return generatedAttachment;
+      } catch (error) {
+        return yield* attachmentFailure(error);
+      }
+    }).pipe(
+      Effect.ensuring(
+        Effect.gen(function* () {
+          if (completed) return;
+          yield* attachmentCall(() => rm(generatedRoot, { recursive: true, force: true })).pipe(Effect.uninterruptible);
+        }).pipe(Effect.orDie),
+      ),
+    );
+  }).bind(this);
+
+  readonly exportAttachment = Effect.fn("AttachmentFiles.exportAttachment")(function* (
+    this: AttachmentFiles,
+    attachment: StoredAttachment,
+    message?: { id: string; index: number },
+  ): Effect.fn.Return<ExportedAttachmentFile | null, AttachmentOperationError> {
+    const resolved = yield* this.resolveTransfer(attachment);
+    if (!resolved) return null;
+    return {
+      sourcePath: resolved.path,
+      relativePath: join(
+        "attachments",
+        message ? `${message.index + 1}-${safeArchiveSegment(message.id)}` : "generated",
+        `${safeArchiveSegment(attachment.id)}-${safeArchiveSegment(attachment.name)}`,
+      ),
+    };
+  }).bind(this);
+}
+
+const VERIFIED_FILES_LIMIT = 4096;
+const VERIFIED_FILE_SETTLED_MS = 2_000n;
+const verifiedFiles = new Set<string>();
+
+function fileFingerprint(path: string, sha256: string, metadata: BigIntStats): string {
+  return JSON.stringify([
+    path,
+    sha256,
+    String(metadata.dev),
+    String(metadata.ino),
+    String(metadata.size),
+    String(metadata.mtimeNs),
+    String(metadata.ctimeNs),
+  ]);
+}
+
+function isSettled(metadata: BigIntStats): boolean {
+  const changedMs = (metadata.mtimeNs > metadata.ctimeNs ? metadata.mtimeNs : metadata.ctimeNs) / 1_000_000n;
+  return BigInt(Date.now()) - changedMs > VERIFIED_FILE_SETTLED_MS;
+}
+
+function rememberVerifiedFile(fingerprint: string): void {
+  verifiedFiles.add(fingerprint);
+  for (const oldest of verifiedFiles) {
+    if (verifiedFiles.size <= VERIFIED_FILES_LIMIT) break;
+    verifiedFiles.delete(oldest);
+  }
+}
+
+const resolveManagedAttachmentEffect = Effect.fn("Attachments.resolveManagedAttachment")(
+  function* (
+    root: string,
+    attachment: StoredAttachment,
+  ): Effect.fn.Return<{ path: string; mimeType: string; name: string } | null, AttachmentOperationError> {
+    try {
+      const [canonicalRoot, canonicalPath] = yield* attachmentCall(() =>
+        Promise.all([realpath(root), realpath(attachment.path)]),
+      );
+      if (!isWithin(canonicalRoot, canonicalPath) && !isWrittenWithin([root], attachment.path)) return null;
+      const metadata = yield* attachmentCall(() => stat(canonicalPath, { bigint: true }));
+      if (!metadata.isFile() || metadata.size !== BigInt(attachment.size)) return null;
+      const fingerprint = fileFingerprint(canonicalPath, attachment.sha256, metadata);
+      if (!verifiedFiles.has(fingerprint)) {
+        if (
+          (yield* sha256File(canonicalPath, attachment.size).pipe(
+            Effect.mapError((error) => attachmentFailure(error.cause)),
+          )) !== attachment.sha256
+        )
+          return null;
+        if (isSettled(metadata)) rememberVerifiedFile(fingerprint);
+      }
+      return { path: canonicalPath, mimeType: attachment.mimeType, name: attachment.name };
+    } catch {
+      return null;
+    }
+  },
+  Effect.catch(() => Effect.succeed(null)),
+);
+
+const writeTransferManifestEffect = Effect.fn("Attachments.writeTransferManifest")(function* (
+  directory: string,
+  manifest: TransferManifest,
+): Effect.fn.Return<void, AttachmentOperationError> {
+  yield* attachmentCall(() =>
+    writeFile(join(directory, TRANSFER_MANIFEST_FILE), `${JSON.stringify(manifest, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    }),
+  ).pipe(Effect.uninterruptible);
+});
+
+const writeGeneratedManifestEffect = Effect.fn("Attachments.writeGeneratedManifest")(function* (
+  attachment: StoredGeneratedAttachment,
+): Effect.fn.Return<void, AttachmentOperationError> {
+  yield* writeTransferManifestEffect(dirname(attachment.path), {
+    version: 2,
+    kind: "generated-attachment",
+    generatedAttachmentId: attachment.id,
+    ...(attachment.ownerAgentId ? { ownerAgentId: attachment.ownerAgentId } : {}),
+    ...(attachment.ownerThreadId !== undefined ? { ownerThreadId: attachment.ownerThreadId } : {}),
+    createdAt: new Date().toISOString(),
+    attachments: [manifestAttachment(attachment)],
+  });
+});
+
+function attachmentRecord(
+  id: string,
+  name: string,
+  size: number,
+  path: string,
+  digest: string,
+  mimeType?: string,
+): StoredAttachment {
+  return {
+    id,
+    name,
+    size,
+    ...attachmentMetadata(name, mimeType),
+    previewUrl: attachmentPreviewUrl(id),
+    path,
+    sha256: digest,
+  };
+}
+
+function manifestAttachment(attachment: StoredAttachment): TransferManifest["attachments"][number] {
+  return {
+    id: attachment.id,
+    name: attachment.name,
+    relativePath: basename(attachment.path),
+    size: attachment.size,
+    kind: attachment.kind,
+    mimeType: attachment.mimeType,
+    previewKind: attachment.previewKind,
+    sha256: attachment.sha256,
+  };
+}
+
+const retryHeldFile = Effect.fn("Attachments.retryHeldFile")(function* (
+  operation: () => Promise<void>,
+): Effect.fn.Return<void, AttachmentOperationError> {
+  for (let attempt = 0; ; attempt += 1) {
+    const result = yield* Effect.result(attachmentCall(operation).pipe(Effect.uninterruptible));
+    if (Result.isSuccess(result)) return;
+    const wait = HELD_FILE_WAITS_MS[attempt];
+    if (wait === undefined || !isHeldTargetError(result.failure.cause)) return yield* result.failure;
+    yield* Effect.sleep(wait);
+  }
+});
+
+function realpathWithoutNativeResolver(path: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    realpathByPathParts(path, (error, resolved) => (error ? reject(error) : resolve(resolved)));
+  });
+}
+
+const inspectSourceEffect = Effect.fn("Attachments.inspectSource")(function* (
+  sourcePath: string,
+): Effect.fn.Return<{ path: string; size: number }, AttachmentOperationError> {
+  const path = yield* attachmentCall(() => realpath(sourcePath)).pipe(
+    Effect.catch(() => attachmentCall(() => realpathWithoutNativeResolver(sourcePath))),
+    Effect.orElseSucceed(() => sourcePath),
+  );
+  const metadata = yield* attachmentCall(() => stat(path));
+  if (!metadata.isFile())
+    return yield* attachmentFailure(
+      new Error(sourceText("error.backend.attachmentNotRegularFile", { name: basename(path) })),
+    );
+  if (metadata.size > MAX_FILE_BYTES)
+    return yield* attachmentFailure(
+      new Error(sourceText("error.attachment.namedFileTooLarge", { name: basename(path) })),
+    );
+  return { path, size: metadata.size };
+});
+
+const NAME_UNITS = 180;
+const NAME_BYTES = 240;
+const ARCHIVE_SEGMENT_UNITS = 120;
+const ARCHIVE_SEGMENT_BYTES = 200;
+const FLAG_TAG_SEQUENCE_OR_INVISIBLE_FORMAT_CHARACTER =
+  /(\u{1F3F4}[\u{E0030}-\u{E0039}\u{E0061}-\u{E007A}]+\u{E007F})|(?![\u200C\u200D])\p{Cf}/gu;
+const UNSAFE_NAME_CHARACTERS = /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}<>:"/\\|?*[\]]+/gu;
+const SHELL_AND_URL_CHARACTERS = /[$`'%]+/gu;
+const SPACES_THAT_MODELS_RETYPE = /(?!\u3000)\p{Zs}/gu;
+const EDGE_DOTS_AND_SPACES = /^[.\s]+|[.\s]+$/gu;
+const WINDOWS_DEVICE_NAME = /^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])\s*(?:\.|$)/iu;
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+const decodeSavedNames = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({ attachments: Schema.Array(Schema.Struct({ name: Schema.String, relativePath: Schema.String })) }),
+  ),
+);
+
+async function savedNameBeside(path: string): Promise<string | null> {
+  const index = join(dirname(path), TRANSFER_MANIFEST_FILE);
+  const metadata = await lstat(index);
+  if (!metadata.isFile() || metadata.size > TRANSFER_MANIFEST_BYTES) return null;
+  const saved = Option.getOrNull(decodeSavedNames(await readFile(index, "utf8")));
+  return saved?.attachments.find(({ relativePath }) => relativePath === basename(path))?.name ?? null;
+}
+
+function sanitizeName(path: string): string {
+  return safeName(path.normalize("NFC"), NAME_UNITS, NAME_BYTES, "attachment");
+}
+
+function safeArchiveSegment(value: string): string {
+  return storageName(safeName(value, ARCHIVE_SEGMENT_UNITS, ARCHIVE_SEGMENT_BYTES, "item"));
+}
+
+function storageName(name: string): string {
+  return name.replace(SHELL_AND_URL_CHARACTERS, "-");
+}
+
+function safeName(path: string, units: number, bytes: number, fallback: string): string {
+  const cleaned = basename(path)
+    .replace(FLAG_TAG_SEQUENCE_OR_INVISIBLE_FORMAT_CHARACTER, (_character, flag?: string) => flag ?? "")
+    .replace(UNSAFE_NAME_CHARACTERS, "-")
+    .replace(SPACES_THAT_MODELS_RETYPE, " ")
+    .replace(EDGE_DOTS_AND_SPACES, "");
+  const value = limitName(cleaned, units, bytes, fallback).replace(EDGE_DOTS_AND_SPACES, "") || fallback;
+  return process.platform === "win32" && WINDOWS_DEVICE_NAME.test(value) ? `_${value}` : value;
+}
+
+function limitName(value: string, units: number, bytes: number, fallback: string): string {
+  if (fitsName(value, units, bytes)) return value;
+  const extension = extname(value);
+  const extensionBytes = Buffer.byteLength(extension);
+  if (!extension || extension.length >= units || extensionBytes >= bytes) return cutGraphemes(value, units, bytes);
+  const stem = cutGraphemes(value.slice(0, -extension.length), units - extension.length, bytes - extensionBytes);
+  return `${stem || fallback}${extension}`;
+}
+
+function cutGraphemes(value: string, units: number, bytes: number): string {
+  let result = "";
+  for (const { segment } of graphemes.segment(value)) {
+    if (!fitsName(result + segment, units, bytes)) break;
+    result += segment;
+  }
+  return result;
+}
+
+function fitsName(value: string, units: number, bytes: number): boolean {
+  return value.length <= units && Buffer.byteLength(value) <= bytes;
+}
+
+export function fileNameOutsideAsarArchives(name: string): string {
+  return extname(name).toLowerCase() === ".asar" ? `${name}_` : name;
+}
+
+function uniqueName(name: string, used: Set<string>): string {
+  const extension = extname(name);
+  const base = name.substring(0, name.length - extension.length);
+  for (let suffix = 1; ; suffix++) {
+    const file = suffix === 1 ? name : `${base}-${suffix}${extension}`;
+    const key = file.toLowerCase();
+    if (used.has(key)) continue;
+    used.add(key);
+    return file;
+  }
+}
+
+async function copyTransferFile(source: string, directory: string, wanted: string, used: Set<string>): Promise<string> {
+  for (;;) {
+    const name = uniqueName(wanted, used);
+    const target = join(directory, name);
+    try {
+      await copyFile(source, target, constants.COPYFILE_EXCL);
+      return name;
+    } catch (cause) {
+      if (!isDynamicRecord(cause) || cause.code !== "EEXIST") throw cause;
+    }
+  }
+}
+
+function attachmentMetadata(
+  name: string,
+  explicitMimeType?: string,
+): { kind: AttachmentKind; mimeType: string; previewKind: AttachmentPreviewKind } {
+  const inferred = attachmentMimeTypeForName(name);
+  const mimeType =
+    inferred.startsWith("audio/") ||
+    inferred.startsWith("video/") ||
+    inferred === "application/zip" ||
+    inferred === "image/svg+xml"
+      ? inferred
+      : explicitMimeType?.trim() || inferred;
+  const previewKind: AttachmentPreviewKind = mimeType.startsWith("image/")
+    ? "image"
+    : mimeType === "application/pdf"
+      ? "pdf"
+      : mimeType.startsWith("text/") || mimeType === "application/json" || mimeType === "message/rfc822"
+        ? "text"
+        : "none";
+  const svg = mimeType.split(";", 1)[0]?.trim().toLowerCase() === "image/svg+xml";
+  return { kind: previewKind === "image" && !svg ? "image" : "file", mimeType, previewKind };
+}
+
+const HEIF_BRANDS = new Set(["heic", "heix", "heim", "heis", "hevc", "hevx", "mif1", "mif2", "msf1"]);
+const HEIF_HEADER_BYTES = 64;
+
+function isHeifImage(header: Uint8Array): boolean {
+  const bytes = Buffer.from(header.subarray(0, HEIF_HEADER_BYTES));
+  if (bytes.length < 12 || bytes.toString("latin1", 4, 8) !== "ftyp") return false;
+  const end = Math.min(bytes.readUInt32BE(0), bytes.length);
+  const brands: string[] = [];
+  for (let offset = 8; offset + 4 <= end; offset += offset === 8 ? 8 : 4) {
+    brands.push(bytes.toString("latin1", offset, offset + 4));
+  }
+  return (
+    !brands.some((brand) => brand === "avif" || brand === "avis") && brands.some((brand) => HEIF_BRANDS.has(brand))
+  );
+}
+
+function heifSafeMimeType(name: string, header: Uint8Array, mimeType?: string): string | undefined {
+  return attachmentMetadata(name, mimeType).kind === "image" && isHeifImage(header)
+    ? "application/octet-stream"
+    : mimeType;
+}
+
+const heifSafeFileMimeType = Effect.fn("Attachments.heifSafeFileMimeType")(function* (
+  name: string,
+  path: string,
+): Effect.fn.Return<string | undefined, AttachmentOperationError> {
+  if (attachmentMetadata(name).kind !== "image") return undefined;
+  const header = yield* attachmentCall(async () => {
+    const file = await open(path, "r");
+    try {
+      const buffer = Buffer.alloc(HEIF_HEADER_BYTES);
+      const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+      return buffer.subarray(0, bytesRead);
+    } finally {
+      await file.close();
+    }
+  });
+  return heifSafeMimeType(name, header);
+});
+
+function attachmentPreviewUrl(id: string): string {
+  return `openbot-attachment://file/${id}`;
+}
+
+export function toAttachmentSummary(attachment: StoredAttachment): AttachmentSummary {
+  const metadata = attachmentMetadata(attachment.name, attachment.mimeType);
+  return {
+    id: attachment.id,
+    name: attachment.name,
+    size: attachment.size,
+    ...metadata,
+    previewUrl: attachment.previewUrl ?? null,
+  };
+}
+
+interface StoredFile {
+  size: number;
+  sha256: string;
+}
+
+const storedFileEffect = Effect.fn("Attachments.storedFile")(function* (
+  path: string,
+): Effect.fn.Return<StoredFile, AttachmentOperationError> {
+  const { size } = yield* attachmentCall(() => stat(path));
+  const sha256 = yield* sha256File(path, size).pipe(Effect.mapError((error) => attachmentFailure(error.cause)));
+  return { size, sha256 };
+});
+
+const repairedCopyEffect = Effect.fn("Attachments.repairedCopy")(function* (
+  sourcePath: string,
+  targetPath: string,
+  name: string,
+): Effect.fn.Return<StoredFile, AttachmentOperationError> {
+  const [expected, copied] = yield* Effect.all([storedFileEffect(sourcePath), storedFileEffect(targetPath)], {
+    concurrency: "unbounded",
+  });
+  if (copied.sha256 === expected.sha256) return copied;
+  const { mode } = yield* attachmentCall(() => stat(sourcePath));
+  yield* attachmentCall(() => rm(targetPath, { force: true })).pipe(Effect.uninterruptible);
+  const rewritten = yield* Effect.acquireUseRelease(
+    attachmentCall(() => open(sourcePath, "r")),
+    (source) => verifiedCopyEffect(source, targetPath, name, MAX_TOTAL_BYTES),
+    (source) => attachmentCall(() => source.close()).pipe(Effect.orDie),
+  );
+  yield* attachmentCall(() => chmod(targetPath, mode));
+  return rewritten;
+});
+
+const createWorkingCopyEffect = Effect.fn("Attachments.createWorkingCopy")(function* (
+  originalPath: string,
+  targetPath: string,
+): Effect.fn.Return<void, AttachmentOperationError> {
+  const folder = dirname(targetPath);
+  yield* attachmentCall(() => mkdir(folder, { recursive: true, mode: 0o700 }));
+  if (yield* attachmentCall(() => fileExists(targetPath))) return;
+  const temporaryPath = join(folder, `.${randomUUID()}.tmp`);
+  yield* Effect.gen(function* () {
+    yield* attachmentCall(() => copyFile(originalPath, temporaryPath, constants.COPYFILE_EXCL));
+    yield* repairedCopyEffect(originalPath, temporaryPath, basename(targetPath));
+    yield* attachmentCall(() => chmod(temporaryPath, 0o600));
+    yield* attachmentCall(() => publishWithoutReplace(temporaryPath, targetPath));
+  }).pipe(Effect.ensuring(Effect.ignore(attachmentCall(() => rm(temporaryPath, { force: true })))));
+}, Effect.uninterruptible);
+
+async function fileExists(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isFile();
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return false;
+    throw error;
+  }
+}
+
+async function publishWithoutReplace(temporaryPath: string, targetPath: string): Promise<void> {
+  try {
+    await link(temporaryPath, targetPath);
+  } catch (error) {
+    if (errorCode(error) === "EEXIST") return;
+    if (!(await fileExists(targetPath))) await rename(temporaryPath, targetPath);
+  }
+}
+
+const verifiedCopyEffect = Effect.fn("Attachments.verifiedCopy")(function* (
+  source: FileHandle,
+  targetPath: string,
+  name: string,
+  remainingTotalBytes: number,
+): Effect.fn.Return<StoredFile, AttachmentOperationError> {
+  const expectedSha256 = yield* copyOpenedFileEffect(source, targetPath, name, remainingTotalBytes);
+  const stored = yield* storedFileEffect(targetPath);
+  if (stored.sha256 !== expectedSha256)
+    return yield* attachmentFailure(new Error(sourceText("error.backend.attachmentCopyFailed", { name })));
+  return stored;
+});
+
+const copyOpenedFileEffect = Effect.fn("Attachments.copyOpenedFile")(
+  (source: FileHandle, targetPath: string, name: string, remainingTotalBytes: number) =>
+    Effect.acquireUseRelease(
+      attachmentCall(() => open(targetPath, "wx", 0o600)),
+      (target) =>
+        Effect.gen(function* () {
+          const buffer = Buffer.allocUnsafe(64 * 1024);
+          const hash = createHash("sha256");
+          let position = 0;
+          for (;;) {
+            const { bytesRead } = yield* attachmentCall(() => source.read(buffer, 0, buffer.byteLength, position));
+            if (bytesRead === 0) return hash.digest("hex");
+            const nextPosition = position + bytesRead;
+            if (nextPosition > MAX_FILE_BYTES)
+              return yield* attachmentFailure(new Error(`${name} exceeds the 100 MB limit.`));
+            if (nextPosition > remainingTotalBytes)
+              return yield* attachmentFailure(new Error(sourceText("error.attachment.totalTooLarge")));
+            hash.update(buffer.subarray(0, bytesRead));
+            let written = 0;
+            while (written < bytesRead) {
+              const result = yield* attachmentCall(() =>
+                target.write(buffer, written, bytesRead - written, position + written),
+              );
+              if (result.bytesWritten === 0)
+                return yield* attachmentFailure(new Error(sourceText("error.backend.attachmentCopyFailed", { name })));
+              written += result.bytesWritten;
+            }
+            position = nextPosition;
+          }
+        }),
+      (target) => attachmentCall(() => target.close()).pipe(Effect.orDie),
+    ),
+);

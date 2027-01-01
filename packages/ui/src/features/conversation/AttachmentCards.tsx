@@ -1,0 +1,408 @@
+import { fileReferenceTone } from "@openbot/brand/file-reference";
+import {
+  attachmentMimeTypeForName,
+  isOpenableAttachmentName,
+  playableMediaKind,
+} from "@openbot/contracts/attachment-files";
+import { type AttachmentSummary, canPreviewAttachment } from "@openbot/contracts/ipc";
+import {
+  AudioLines,
+  Button,
+  Download,
+  ExternalLink,
+  Eye,
+  FileNameText,
+  FileText,
+  Film,
+  LabelTooltip,
+  LabelTooltipTrigger,
+  Play,
+  RadialProgress,
+  RefreshCw,
+  Stop,
+} from "@openbot/ui";
+import { createEffect, createSignal, For, Match, Show, Switch, untrack } from "solid-js";
+import { useText } from "../../text";
+import { createImageLoadRetry } from "./image-load-retry";
+import { MediaFilePreview } from "./MediaFilePreview";
+import type { VideoStageMenu } from "./VideoStage";
+import { createVideoPoster, REMOTE_PREVIEW_URL } from "./video-poster";
+import { createViewportVisibility } from "./viewport-visibility";
+
+export interface AttachmentMediaLoadOptions {
+  priority?: boolean | undefined;
+  signal?: AbortSignal | undefined;
+}
+
+export interface AttachmentMediaSource {
+  url(attachmentId: string): string | undefined;
+  load(
+    attachment: AttachmentSummary,
+    limit?: "thumbnail" | "generated",
+    options?: AttachmentMediaLoadOptions,
+  ): Promise<boolean>;
+  posterUrl?(attachmentId: string): string | undefined;
+  loadPoster?(attachment: AttachmentSummary): Promise<boolean>;
+  thumbnailLimit: number;
+  thumbnailLimitFor?(attachment: AttachmentSummary): number;
+  generatedImageLimit: number;
+  mediaLimit: number;
+}
+
+export function thumbnailLimitFor(source: AttachmentMediaSource, attachment: AttachmentSummary): number {
+  return source.thumbnailLimitFor?.(attachment) ?? source.thumbnailLimit;
+}
+
+export type AttachmentDownloadState = { phase: "downloading"; received: number; total: number } | { phase: "failed" };
+
+export interface AttachmentDownloads {
+  state(attachmentId: string): AttachmentDownloadState | undefined;
+  stop?: ((attachment: AttachmentSummary) => void) | undefined;
+  retry(attachment: AttachmentSummary): void;
+}
+
+export function AttachmentCards(props: {
+  attachments: AttachmentSummary[];
+  mediaSource?: AttachmentMediaSource | undefined;
+  copyUrl?: ((attachment: AttachmentSummary) => string | undefined) | undefined;
+  deferredImages?: ReadonlySet<string> | undefined;
+  onShowPicture?: ((attachment: AttachmentSummary) => void) | undefined;
+  downloads?: AttachmentDownloads | undefined;
+  onPreview: (attachment: AttachmentSummary, origin: HTMLElement) => void;
+  onAction: (attachment: AttachmentSummary, action: "open" | "reveal" | "download") => void;
+}) {
+  const { t, format } = useText();
+  const opensOutsideApp = (attachment: AttachmentSummary) =>
+    props.mediaSource === undefined && isOpenableAttachmentName(attachment.name);
+  const mediaKind = (attachment: AttachmentSummary) =>
+    playableMediaKind(attachment.mimeType || attachmentMimeTypeForName(attachment.name));
+  const [loadingMedia, setLoadingMedia] = createSignal<ReadonlySet<string>>(new Set());
+  const [playRequested, setPlayRequested] = createSignal<ReadonlySet<string>>(new Set());
+  const started = (attachment: AttachmentSummary) => {
+    if (!playRequested().has(attachment.id)) return;
+    setPlayRequested((current) => {
+      const next = new Set(current);
+      next.delete(attachment.id);
+      return next;
+    });
+  };
+  const [unplayable, setUnplayable] = createSignal<ReadonlySet<string>>(new Set());
+  const markUnplayable = (attachment: AttachmentSummary) =>
+    setUnplayable((current) => new Set(current).add(attachment.id));
+  const sourceUrl = (attachment: AttachmentSummary) =>
+    attachment.previewUrl ? undefined : props.mediaSource?.url(attachment.id);
+  const imageUrl = (attachment: AttachmentSummary) => attachment.previewUrl ?? sourceUrl(attachment);
+  const canLoadMedia = (attachment: AttachmentSummary) =>
+    !attachment.previewUrl &&
+    Boolean(mediaKind(attachment)) &&
+    props.mediaSource !== undefined &&
+    attachment.size <= props.mediaSource.mediaLimit &&
+    !sourceUrl(attachment);
+  const showsPlayer = (attachment: AttachmentSummary) =>
+    Boolean(imageUrl(attachment)) || (mediaKind(attachment) === "video" && canLoadMedia(attachment));
+  const showsVideo = (attachment: AttachmentSummary) =>
+    mediaKind(attachment) === "video" && showsPlayer(attachment) && !unplayable().has(attachment.id);
+  const download = (attachment: AttachmentSummary) => props.downloads?.state(attachment.id);
+  const downloading = (attachment: AttachmentSummary) => {
+    const state = download(attachment);
+    return state?.phase === "downloading" ? state : undefined;
+  };
+  const percent = (state: { received: number; total: number }) =>
+    state.total > 0 ? Math.min(100, Math.floor((state.received / state.total) * 100)) : 0;
+  const status = (attachment: AttachmentSummary, imageUnavailable = false) => {
+    const state = download(attachment);
+    if (state?.phase === "failed") return t("attachment.downloadFailed");
+    if (state?.phase === "downloading")
+      return t("attachment.downloadProgress", {
+        received: format.fileSizeAmount(state.received, state.total),
+        total: format.fileSize(state.total),
+      });
+    if (imageUnavailable) return t("chat.image.unavailable");
+    return format.fileSize(attachment.size);
+  };
+  const loadMedia = async (attachment: AttachmentSummary) => {
+    const source = props.mediaSource;
+    if (!source || loadingMedia().has(attachment.id)) return;
+    setLoadingMedia((current) => new Set(current).add(attachment.id));
+    try {
+      if (await source.load(attachment)) setPlayRequested((current) => new Set(current).add(attachment.id));
+      else markUnplayable(attachment);
+    } finally {
+      setLoadingMedia((current) => {
+        const next = new Set(current);
+        next.delete(attachment.id);
+        return next;
+      });
+    }
+  };
+
+  return (
+    <div class="message-attachments">
+      <For each={props.attachments} keyed={(attachment) => attachment.id}>
+        {(attachment) => {
+          const isDeferredImage = () => props.deferredImages?.has(attachment().id) === true;
+          const canShowPicture = () =>
+            isDeferredImage() && Boolean(attachment().previewUrl) && props.onShowPicture !== undefined;
+          const imageViewport = createViewportVisibility("600px 0px", false);
+          const videoViewport = createViewportVisibility("500px 0px", true);
+          createEffect(
+            () => {
+              const source = props.mediaSource;
+              if (
+                !imageViewport.visible() ||
+                !source ||
+                attachment().previewUrl ||
+                attachment().previewKind !== "image" ||
+                isDeferredImage()
+              )
+                return;
+              if (attachment().size <= thumbnailLimitFor(source, attachment())) return source;
+            },
+            (source) => {
+              if (!source) return;
+              const controller = new AbortController();
+              void source.load(untrack(attachment), "thumbnail", { signal: controller.signal });
+              return () => controller.abort();
+            },
+          );
+          const [failedCopyUrl, setFailedCopyUrl] = createSignal<string>();
+          const preferredCopyUrl = () => {
+            const copy = props.copyUrl?.(attachment());
+            return copy && copy !== imageUrl(attachment()) && copy !== failedCopyUrl() ? copy : undefined;
+          };
+          const thumbnailSrc = () => preferredCopyUrl() ?? imageUrl(attachment());
+          const imageRetry = createImageLoadRetry(() => thumbnailSrc());
+          const [failedImageUrl, setFailedImageUrl] = createSignal<string>();
+          const imageUnavailable = () => failedImageUrl() !== undefined && failedImageUrl() === imageUrl(attachment());
+          const showsImage = () =>
+            !isDeferredImage() &&
+            attachment().previewKind === "image" &&
+            Boolean(thumbnailSrc()) &&
+            !imageRetry.waiting() &&
+            !imageUnavailable();
+          const imageFailed = () => {
+            const copy = preferredCopyUrl();
+            if (copy) {
+              setFailedCopyUrl(copy);
+              return;
+            }
+            const url = imageUrl(attachment());
+            if (url && !imageRetry.failed()) setFailedImageUrl(url);
+          };
+          const mediaPreload = () => {
+            if (mediaKind(attachment()) === "video") {
+              if (REMOTE_PREVIEW_URL.test(attachment().previewUrl ?? "")) return "none";
+              return videoViewport.visible() ? "metadata" : "none";
+            }
+            return attachment().previewUrl ? "none" : "metadata";
+          };
+          const actionCount = () =>
+            canShowPicture() || (canLoadMedia(attachment()) && mediaKind(attachment()) === "audio") ? "3" : undefined;
+          const poster = createVideoPoster(
+            () => (showsVideo(attachment()) ? attachment() : undefined),
+            () => props.mediaSource,
+          );
+          let card: HTMLDivElement | undefined;
+          const previews = () => canPreviewAttachment(attachment());
+          const videoMenu = (): VideoStageMenu => {
+            const actions = [
+              { label: t("common.download"), onSelect: () => props.onAction(attachment(), "download") },
+              { label: t("attachment.openFile"), onSelect: () => props.onAction(attachment(), "open") },
+            ];
+            if (canPreviewAttachment(attachment()) && card) {
+              const origin = card;
+              actions.unshift({
+                label: t("chat.preview.preview"),
+                onSelect: () => props.onPreview(attachment(), origin),
+              });
+            }
+            return {
+              details: [attachment().name, status(attachment())],
+              actions,
+            };
+          };
+          const openFileAction = () =>
+            opensOutsideApp(attachment()) ? () => props.onAction(attachment(), "open") : undefined;
+          const player = () => (
+            <MediaFilePreview
+              kind={mediaKind(attachment())}
+              src={imageUrl(attachment())}
+              poster={poster()}
+              name={attachment().name}
+              class="attachment-media-player"
+              preload={mediaPreload()}
+              autoplay={playRequested().has(attachment().id)}
+              attachmentId={attachment().id}
+              loading={loadingMedia().has(attachment().id)}
+              onLoad={() => void loadMedia(attachment())}
+              onPlay={() => started(attachment())}
+              onError={() => markUnplayable(attachment())}
+              menu={videoMenu()}
+              onDownload={() => props.onAction(attachment(), "download")}
+              onOpenFile={openFileAction()}
+            />
+          );
+          return (
+            <div
+              ref={(element) => {
+                card = element;
+                imageViewport.observe(element);
+                videoViewport.observe(element);
+              }}
+              class="message-attachment"
+              data-actions={actionCount()}
+              data-media={mediaKind(attachment()) ?? undefined}
+              data-player={showsVideo(attachment()) ? "video" : undefined}
+              data-download={download(attachment())?.phase}
+            >
+              <Show when={showsVideo(attachment())}>{player()}</Show>
+              <Button
+                variant="ghost"
+                type="button"
+                class="attachment-preview-button"
+                disabled={!previews() && downloading(attachment()) !== undefined}
+                aria-label={t(previews() ? "attachment.preview" : "attachment.open", { name: attachment().name })}
+                data-attachment-id={attachment().id}
+                data-cuelume-tap="open"
+                onClick={(event) =>
+                  previews() ? props.onPreview(attachment(), event.currentTarget) : props.onAction(attachment(), "open")
+                }
+              >
+                <Show
+                  when={showsImage()}
+                  fallback={
+                    <span
+                      class="attachment-file-visual"
+                      data-file-tone={fileReferenceTone(attachment().name)}
+                      aria-hidden="true"
+                    >
+                      <Show when={mediaKind(attachment())} fallback={<FileText />}>
+                        <Show when={mediaKind(attachment()) === "audio"} fallback={<Film />}>
+                          <AudioLines />
+                        </Show>
+                      </Show>
+                    </span>
+                  }
+                >
+                  <span
+                    class="attachment-file-visual attachment-file-image"
+                    data-file-tone={fileReferenceTone(attachment().name)}
+                  >
+                    <img src={thumbnailSrc() ?? ""} alt="" loading="lazy" decoding="async" onError={imageFailed} />
+                  </span>
+                </Show>
+                <span class="attachment-file-copy">
+                  <strong title={attachment().name}>
+                    <FileNameText name={attachment().name} />
+                  </strong>
+                  <small>{status(attachment(), imageUnavailable())}</small>
+                </span>
+              </Button>
+              <Show when={canShowPicture()}>
+                <LabelTooltip content={t("attachment.showPicture", { name: attachment().name })}>
+                  <LabelTooltipTrigger
+                    as={Button}
+                    variant="ghost"
+                    type="button"
+                    class="attachment-open-button"
+                    aria-label={t("attachment.showPicture", { name: attachment().name })}
+                    onClick={() => props.onShowPicture?.(attachment())}
+                  >
+                    <Eye />
+                  </LabelTooltipTrigger>
+                </LabelTooltip>
+              </Show>
+              <Show when={canLoadMedia(attachment()) && mediaKind(attachment()) === "audio"}>
+                <Button
+                  variant="ghost"
+                  type="button"
+                  class="attachment-open-button"
+                  aria-label={t("attachment.loadMedia", { name: attachment().name })}
+                  disabled={loadingMedia().has(attachment().id)}
+                  aria-busy={loadingMedia().has(attachment().id) ? "true" : undefined}
+                  onClick={() => void loadMedia(attachment())}
+                >
+                  <Play />
+                </Button>
+              </Show>
+              <Switch
+                fallback={
+                  <Button
+                    variant="ghost"
+                    type="button"
+                    class="attachment-open-button"
+                    aria-label={t("attachment.download", { name: attachment().name })}
+                    onClick={() => props.onAction(attachment(), "download")}
+                  >
+                    <Download />
+                  </Button>
+                }
+              >
+                <Match when={!props.downloads?.stop && downloading(attachment())}>
+                  {(state) => (
+                    <span class="attachment-download-progress">
+                      <RadialProgress
+                        class="attachment-download-ring"
+                        value={percent(state())}
+                        aria-label={t("attachment.download", { name: attachment().name })}
+                      />
+                    </span>
+                  )}
+                </Match>
+                <Match when={downloading(attachment())}>
+                  {(state) => (
+                    <Button
+                      variant="ghost"
+                      type="button"
+                      class="attachment-open-button attachment-download-stop"
+                      aria-label={t("attachment.stopDownload", {
+                        name: attachment().name,
+                        percent: String(percent(state())),
+                      })}
+                      onClick={() => props.downloads?.stop?.(attachment())}
+                    >
+                      <RadialProgress class="attachment-download-ring" value={percent(state())} aria-hidden="true">
+                        <Stop />
+                      </RadialProgress>
+                    </Button>
+                  )}
+                </Match>
+                <Match when={download(attachment())?.phase === "failed"}>
+                  <Button
+                    variant="ghost"
+                    type="button"
+                    class="attachment-open-button"
+                    aria-label={t("attachment.retryDownload", { name: attachment().name })}
+                    onClick={() => props.downloads?.retry(attachment())}
+                  >
+                    <RefreshCw />
+                  </Button>
+                </Match>
+              </Switch>
+              <LabelTooltip content={t("attachment.openFile")}>
+                <LabelTooltipTrigger
+                  as={Button}
+                  variant="ghost"
+                  type="button"
+                  class="attachment-open-button"
+                  aria-label={t("attachment.open", { name: attachment().name })}
+                  disabled={downloading(attachment()) !== undefined}
+                  onClick={() => props.onAction(attachment(), "open")}
+                >
+                  <ExternalLink />
+                </LabelTooltipTrigger>
+              </LabelTooltip>
+              <Show when={showsPlayer(attachment()) && !showsVideo(attachment())}>{player()}</Show>
+            </div>
+          );
+        }}
+      </For>
+    </div>
+  );
+}
+
+export function fileBadge(attachment: AttachmentSummary): string {
+  if (attachment.previewKind === "pdf") return "PDF";
+  if (attachment.previewKind === "text") return "TXT";
+  return attachment.name.split(".").at(-1)?.slice(0, 4).toUpperCase() || "FILE";
+}

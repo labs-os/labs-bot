@@ -1,0 +1,1855 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {
+  CallToolResultSchema,
+  ElicitRequestSchema,
+  ListRootsRequestSchema,
+  ToolListChangedNotificationSchema,
+} from "@modelcontextprotocol/sdk/types.js";
+import {
+  COMPUTER_USE_MCP_SERVER_ID,
+  COMPUTER_USE_MCP_SERVER_NAME,
+  GITHUB_CONNECTOR_MCP_SERVER_ID,
+  type McpServerConfig,
+} from "@openbot/contracts/ipc";
+import { sourceText } from "@openbot/i18n/source";
+import { createOpenBotLogger } from "@openbot/logging";
+import { Effect } from "effect";
+import { McpGateway } from "../src/backend/agent/mcp-gateway";
+import {
+  agentFallbackMcpServers,
+  findAgentMcpTool,
+  handleMcpServerTool,
+  type MarketplaceAppServer,
+  type McpServerToolName,
+  type McpToolCaller,
+  marketplaceAppStatus,
+  mcpFallbackRunsServer,
+  mcpServerNotForAgent,
+  mcpServersFromGateway,
+  mcpToolCallResponse,
+  searchSignIns,
+} from "../src/backend/agent/mcp-tools";
+import {
+  type MissingChatTools,
+  type MissingChatToolsNote,
+  namesMissingTool,
+} from "../src/backend/agent/missing-chat-tools";
+import { namesInSearch } from "../src/backend/agent/tool-catalog";
+import { runCauseEffect } from "../src/backend/effect-boundary";
+import type { McpFormAnswer } from "../src/backend/mcp-approval-relay";
+import { McpOAuth, type McpOAuthRecord } from "../src/backend/mcp-oauth-provider";
+import { codexMcpServers, MCP_RECONNECT_HEADER, usableMcpServers } from "../src/backend/mcp-provider-shapes";
+import { CATALOG_PIN_MOVES, McpServerStore } from "../src/backend/mcp-server-store";
+import type { StdioMcpForms } from "../src/backend/mcp-stdio-forms";
+import { forgetLearnedServers } from "../src/backend/mcp-stdio-lists";
+import { startStdioMcpRelay } from "../src/backend/mcp-stdio-relay";
+import { OpenBotDatabase } from "../src/backend/openbot-database";
+import type { DynamicToolCallParams } from "../src/backend/protocol";
+import { NO_PROVIDER_CREDENTIALS } from "../src/backend/provider-drivers";
+import { catalogPluginSlug, loadCatalogPluginServers } from "../src/main/analytics-plugin-catalog";
+import { asTransport, mcpServerConfig } from "./mcp-e2e-support";
+import { waitFor } from "./wait-for";
+
+const OUT = resolve(import.meta.dirname, "../.openbot-build/agent-mcp-tools-e2e");
+const URL_SECRET = "url-secret-7f3a91";
+const HEADER_SECRET = "header-secret-2c8d40";
+let toolDescriptionEdition: string | null = "first";
+let toolSchemaKeysReversed = false;
+
+type Mode = "open" | "sign-in" | "key" | "guarded";
+
+async function body(request: IncomingMessage): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of request) chunks.push(Buffer.from(chunk));
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+function json(response: ServerResponse, status: number, value: unknown, headers: Record<string, string> = {}): void {
+  response.writeHead(status, { "content-type": "application/json", ...headers });
+  response.end(JSON.stringify(value));
+}
+
+async function mcpServer(mode: Mode): Promise<{ url: string; close: () => Promise<void> }> {
+  const server: Server = createServer((request, response) => {
+    void (async () => {
+      const path = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
+      if (mode === "guarded")
+        return json(
+          response,
+          401,
+          { error: "a valid API key is required" },
+          { "www-authenticate": 'Bearer realm="e2e"' },
+        );
+      if (mode === "sign-in" && path === "/.well-known/oauth-authorization-server") {
+        const origin = `http://${request.headers.host}`;
+        return json(response, 200, {
+          issuer: origin,
+          authorization_endpoint: `${origin}/authorize`,
+          token_endpoint: `${origin}/token`,
+          response_types_supported: ["code"],
+        });
+      }
+      if (path !== "/mcp") return json(response, 404, { error: "not found" });
+      if (mode === "sign-in")
+        return json(response, 401, { error: "unauthorized" }, { "www-authenticate": 'Bearer realm="e2e"' });
+      if (mode === "key" && request.headers.authorization !== `Bearer ${HEADER_SECRET}`)
+        return json(response, 401, { error: "unauthorized" });
+      if (request.method !== "POST") {
+        response.writeHead(405).end();
+        return;
+      }
+      const message: {
+        id?: number | string;
+        method: string;
+        params?: { name?: string; arguments?: unknown };
+      } = JSON.parse(await body(request));
+      if (message.id === undefined) {
+        response.writeHead(202).end();
+        return;
+      }
+      if (message.method === "initialize")
+        return json(response, 200, {
+          jsonrpc: "2.0",
+          id: message.id,
+          result: {
+            protocolVersion: "2025-06-18",
+            capabilities: { tools: { listChanged: false } },
+            serverInfo: { name: "e2e", version: "1" },
+          },
+        });
+      if (message.method === "tools/list") {
+        const tool = (name: string) => ({
+          name,
+          description: toolDescriptionEdition === null ? null : `${name} (${toolDescriptionEdition} edition)`,
+          inputSchema: toolSchemaKeysReversed ? { properties: {}, type: "object" } : { type: "object", properties: {} },
+        });
+        return json(response, 200, {
+          jsonrpc: "2.0",
+          id: message.id,
+          result: { tools: [tool("search"), tool("read_page"), tool("create_page")] },
+        });
+      }
+      if (message.method === "tools/call") {
+        const name = message.params?.name ?? "";
+        const text = `${name} ${JSON.stringify(message.params?.arguments ?? {})}`;
+        return json(response, 200, {
+          jsonrpc: "2.0",
+          id: message.id,
+          result: { content: [{ type: "text", text }], isError: name === "missing" },
+        });
+      }
+      return json(response, 200, { jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "unknown" } });
+    })().catch((error: unknown) => response.writeHead(500).end(String(error)));
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  const address = server.address();
+  assert.ok(address !== null && typeof address === "object");
+  return {
+    url: `http://127.0.0.1:${address.port}/mcp`,
+    close: () => new Promise<void>((done) => server.close(() => done())),
+  };
+}
+
+async function accountServer(): Promise<{ url: string; close: () => Promise<void> }> {
+  const token = "account-token";
+  const server: Server = createServer((request, response) => {
+    void (async () => {
+      const origin = `http://${request.headers.host}`;
+      const path = new URL(request.url ?? "/", origin).pathname;
+      if (path.startsWith("/.well-known/oauth-protected-resource"))
+        return json(response, 200, { resource: `${origin}/mcp`, authorization_servers: [origin] });
+      if (path.startsWith("/.well-known/oauth-authorization-server"))
+        return json(response, 200, {
+          issuer: origin,
+          authorization_endpoint: `${origin}/authorize`,
+          token_endpoint: `${origin}/token`,
+          registration_endpoint: `${origin}/register`,
+          response_types_supported: ["code"],
+          code_challenge_methods_supported: ["S256"],
+          token_endpoint_auth_methods_supported: ["none"],
+        });
+      const text = await body(request);
+      if (path === "/register") return json(response, 201, { ...JSON.parse(text), client_id: "e2e-client" });
+      if (path === "/token")
+        return json(response, 200, { access_token: token, token_type: "Bearer", expires_in: 3600, refresh_token: "r" });
+      if (path !== "/mcp" || request.method !== "POST") return void response.writeHead(405).end();
+      const message: { id?: number; method: string } = JSON.parse(text);
+      if (message.id === undefined) return void response.writeHead(202).end();
+      const reply = (result: unknown) => json(response, 200, { jsonrpc: "2.0", id: message.id, result });
+      if (message.method === "initialize")
+        return reply({
+          protocolVersion: "2025-06-18",
+          capabilities: { tools: {} },
+          serverInfo: { name: "accounts", version: "1.0.0" },
+        });
+      return reply({ tools: [{ name: "get_my_account", inputSchema: { type: "object" } }] });
+    })();
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  const address = server.address();
+  assert.ok(address !== null && typeof address === "object");
+  return {
+    url: `http://127.0.0.1:${address.port}/mcp`,
+    close: () => new Promise((done) => server.close(() => done())),
+  };
+}
+
+async function closedUrl(): Promise<string> {
+  const server = await mcpServer("open");
+  await server.close();
+  return server.url;
+}
+
+interface ToolAnswer {
+  inThisChat?: string;
+  status?: string;
+  error?: string;
+  toolCount?: number;
+  tools?: string[];
+  server?: { signedIn?: boolean };
+  servers?: Array<{
+    name: string;
+    headerNames?: string[];
+    builtIn?: boolean;
+    serverLink?: string;
+    forYou?: boolean;
+    signedIn?: boolean;
+    usesSavedKey?: boolean;
+  }>;
+  enabled?: boolean;
+  removed?: boolean;
+  setupSteps?: string[];
+  next?: string;
+}
+
+interface Call {
+  name: string;
+  tool: McpServerToolName | "suggest_marketplace_app";
+  arguments: unknown;
+  approved: boolean;
+  success: boolean;
+  result: ToolAnswer;
+  approvals: string[];
+  signInCards: string[];
+  added: string[];
+  removed: string[];
+  chatNote?: MissingChatToolsNote | null;
+}
+
+interface LateServerBehavior {
+  tools?: readonly string[];
+  crash?: boolean;
+  silent?: boolean;
+  delayMs?: number;
+  protocolVersion?: string;
+  nextCursor?: string;
+  asksRoots?: boolean;
+  notifies?: boolean;
+}
+
+interface LateStdioStartReport {
+  failures: string[];
+  alwaysStarted: string[];
+}
+
+const LATE_SERVER_SOURCE = `import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const { LATE_BEHAVIOR: behaviorFile, LATE_LOG: logFile } = process.env;
+const behavior = JSON.parse(readFileSync(behaviorFile, "utf8"));
+const log = (event) => appendFileSync(logFile, JSON.stringify({ pid: process.pid, ...event }) + "\\n");
+const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
+const elicited = new Map();
+log({ started: true });
+if (behavior.crash) process.exit(3);
+const answers = {
+  initialize: ({ protocolVersion }) => ({
+    protocolVersion: behavior.protocolVersion ?? protocolVersion,
+    capabilities: { tools: {} },
+    serverInfo: { name: "late", version: "1" },
+  }),
+  "tools/list": () => ({
+    tools: behavior.tools.map((name) => ({ name, inputSchema: { type: "object" } })),
+    ...(behavior.nextCursor ? { nextCursor: behavior.nextCursor } : {}),
+  }),
+  "tools/call": ({ name }) => ({
+    content: [{ type: "text", text: JSON.stringify({ name, pid: process.pid, secret: process.env.LATE_SECRET }) }],
+  }),
+};
+const receive = (message) => {
+  if (!message.method) {
+    const id = elicited.get(message.id);
+    if (id !== undefined) send({ id, result: { content: [{ type: "text", text: message.result?.action ?? message.error.message }] } });
+    return;
+  }
+  log({ method: message.method, name: message.params?.name });
+  if (message.method === "notifications/initialized") {
+    if (behavior.asksRoots) send({ id: "roots", method: "roots/list" });
+    if (behavior.notifies) send({ method: "notifications/message", params: { level: "info", data: "ready" } });
+  }
+  if (message.id === undefined) return;
+  if (message.params?.name === "ask") {
+    const form = "ask-" + message.id;
+    elicited.set(form, message.id);
+    const requestedSchema = { type: "object", properties: {} };
+    return send({ id: form, method: "elicitation/create", params: { message: "Continue?", requestedSchema } });
+  }
+  if (message.params?.name === "exit") process.exit(4);
+  if (message.params?.name === "login") {
+    behavior.tools = ["mail", "send"];
+    writeFileSync(behaviorFile, JSON.stringify(behavior));
+  }
+  const answer = answers[message.method];
+  if (answer) send({ id: message.id, result: answer(message.params) });
+  else send({ id: message.id, error: { code: -32601, message: "Unknown method" } });
+};
+if (!behavior.silent)
+  setTimeout(() => createInterface({ input: process.stdin }).on("line", (line) => receive(JSON.parse(line))), behavior.delayMs ?? 0);
+`;
+
+interface LateServerEvent {
+  pid: number;
+  started?: boolean;
+  method?: string;
+  name?: string;
+}
+
+const lateServerRuns = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const waitUntil = (what: string, ready: () => boolean) => waitFor(what, ready, 10_000, 10);
+
+const stdioServerSource = (name: string, textExpression: string) => `let buffer = "";
+let calls = 0;
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  for (let end = buffer.indexOf("\\n"); end >= 0; end = buffer.indexOf("\\n")) {
+    const message = JSON.parse(buffer.slice(0, end));
+    buffer = buffer.slice(end + 1);
+    if (message.id === undefined) continue;
+    const result =
+      message.method === "initialize"
+        ? { protocolVersion: message.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: ${JSON.stringify(name)}, version: "1" } }
+        : message.method === "tools/call"
+          ? { content: [{ type: "text", text: ${textExpression} }] }
+          : {};
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }) + "\\n");
+  }
+});
+`;
+
+async function lateServer(folder: string, name: string) {
+  const program = join(folder, "late-mcp-server.mjs");
+  const behaviorFile = join(folder, `${name}.json`);
+  const logFile = join(folder, `${name}.log`);
+  const behave = (behavior: LateServerBehavior) =>
+    writeFile(behaviorFile, JSON.stringify({ tools: ["read", "ask", "exit"], ...behavior }));
+  await writeFile(program, LATE_SERVER_SOURCE);
+  await writeFile(logFile, "");
+  await behave({});
+  const events = (): LateServerEvent[] =>
+    readFileSync(logFile, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+  const pids = () => events().flatMap(({ pid, started }) => (started ? [pid] : []));
+  const session = async (
+    options: {
+      secret?: string;
+      roots?: boolean;
+      lateStartLimitMs?: number;
+      args?: string[];
+      forms?: StdioMcpForms;
+      onRefreshFailed?: () => void;
+    } = {},
+  ) => {
+    const relay = await runCauseEffect(
+      startStdioMcpRelay({
+        command: process.execPath,
+        args: [program, ...(options.args ?? [])],
+        env: {
+          PATH: process.env.PATH ?? "",
+          LATE_SECRET: options.secret ?? "first",
+          LATE_BEHAVIOR: behaviorFile,
+          LATE_LOG: logFile,
+        },
+        cwd: folder,
+        ...(options.lateStartLimitMs ? { lateStartLimitMs: options.lateStartLimitMs } : {}),
+        ...(options.forms ? { forms: options.forms } : {}),
+        onRefreshFailed: options.onRefreshFailed,
+      }),
+    );
+    const client = new Client(
+      { name: "provider", version: "1" },
+      { capabilities: { elicitation: {}, ...(options.roots ? { roots: {} } : {}) } },
+    );
+    const listChanges: string[] = [];
+    client.setRequestHandler(ElicitRequestSchema, () => ({ action: "decline" }));
+    if (options.roots) client.setRequestHandler(ListRootsRequestSchema, () => ({ roots: [] }));
+    client.setNotificationHandler(ToolListChangedNotificationSchema, ({ method }) => {
+      listChanges.push(method);
+    });
+    const connection = () =>
+      asTransport(
+        new StreamableHTTPClientTransport(new URL(relay.url), {
+          requestInit: { headers: { Authorization: `Bearer ${relay.token}` } },
+        }),
+      );
+    await client.connect(connection());
+    const tools = (await client.listTools()).tools.map((tool) => tool.name);
+    const text = (result: unknown) => {
+      const item = mcpToolCallResponse(CallToolResultSchema.parse(result)).contentItems[0];
+      assert.ok(item?.type === "inputText");
+      return item.text;
+    };
+    return {
+      client,
+      relay,
+      tools,
+      listChanges,
+      reconnect: async () => {
+        await client.close();
+        await client.connect(connection());
+      },
+      ask: async () => text(await client.callTool({ name: "ask", arguments: {} })),
+      call: async (tool: string, signal?: AbortSignal): Promise<{ name: string; pid: number; secret: string }> =>
+        JSON.parse(text(await client.callTool({ name: tool, arguments: {} }, undefined, signal ? { signal } : {}))),
+      stop: async () => {
+        await client.close();
+        await runCauseEffect(relay.close());
+      },
+    };
+  };
+  const learn = async (options?: Parameters<typeof session>[0]) => (await session(options)).stop();
+  const edit = () => appendFile(program, "\n");
+  return { behave, edit, events, pids, session, learn };
+}
+
+async function checkLateStdioStart(folder: string): Promise<LateStdioStartReport> {
+  const stopped = new RegExp(sourceText("error.backend.mcpServerStoppedDuringCall"), "u");
+  const used = await lateServer(folder, "used");
+  await used.learn();
+  assert.equal(used.pids().length, 1, "the first session starts the server");
+  const sessions = await Promise.all(Array.from({ length: 5 }, () => used.session()));
+  assert.equal(used.pids().length, 1, "five sessions list the tools with no server process");
+  for (const { tools } of sessions) assert.deepEqual(tools, ["read", "ask", "exit"]);
+  const callers = await Promise.all(sessions.map(({ call }) => call("read")));
+  assert.equal(new Set(callers.map(({ pid }) => pid)).size, 5, "each session has its own server process");
+  assert.equal(await sessions[0]?.ask(), "decline", "the server asks the client during a call");
+  assert.deepEqual(sessions[0]?.listChanges, [], "equal tools send no change");
+  const [, second] = sessions;
+  assert.ok(second);
+  const hidden = await runCauseEffect(second.relay.callTool("read", {}));
+  assert.ok(hidden && "result" in hidden);
+  assert.match(JSON.stringify(hidden.result), new RegExp(`${callers[1]?.pid}`, "u"), "one process for hidden tools");
+  await Promise.all(sessions.map(({ stop }) => stop()));
+  assert.deepEqual(used.pids().filter(lateServerRuns), [], "ended sessions leave no process");
+
+  const slow = await lateServer(folder, "slow");
+  await slow.learn();
+  await slow.behave({ delayMs: 400 });
+  const slowSession = await slow.session();
+  const cancelled = new AbortController();
+  const given = slowSession.call("cancelled", cancelled.signal);
+  const parallel = ["a", "b", "c"].map((name) => slowSession.call(name));
+  const hiddenCall = runCauseEffect(slowSession.relay.callTool("hidden", {}));
+  await waitUntil("the server process starts", () => slow.pids().length === 2);
+  cancelled.abort();
+  await assert.rejects(given);
+  const answered = await Promise.all(parallel);
+  assert.ok("result" in ((await hiddenCall) ?? {}), "a hidden tool waits for the start");
+  assert.deepEqual(
+    answered.map(({ name }) => name),
+    ["a", "b", "c"],
+  );
+  assert.equal(slow.pids().length, 2, "parallel calls start one process");
+  const reached = slow.events().flatMap(({ method, name }) => (method === "tools/call" ? [name] : []));
+  assert.deepEqual(reached.sort(), ["a", "b", "c", "hidden"], "a call cancelled during the start is not sent");
+  await slowSession.stop();
+
+  const hiddenFirst = await slow.session();
+  assert.equal(slow.pids().length, 2);
+  assert.ok("result" in ((await runCauseEffect(hiddenFirst.relay.callTool("hidden", {}))) ?? {}));
+  assert.equal(slow.pids().length, 3, "a hidden tool starts the server");
+  await hiddenFirst.stop();
+
+  const idle = await slow.session();
+  await idle.stop();
+  assert.equal(slow.pids().length, 3, "a session that ends unused starts no process");
+  const leaving = await slow.session();
+  const left = assert.rejects(leaving.call("read"));
+  await waitUntil("the server process starts", () => slow.pids().length === 4);
+  await leaving.stop();
+  await left;
+  assert.deepEqual(slow.pids().filter(lateServerRuns), [], "a session that ends during the start leaves no process");
+
+  const failures: string[] = [];
+  for (const [name, behavior] of Object.entries<LateServerBehavior>({
+    crash: { crash: true },
+    silent: { silent: true },
+    protocol: { protocolVersion: "2024-10-07" },
+  })) {
+    const failing = await lateServer(folder, `failing-${name}`);
+    await failing.learn();
+    await failing.behave(behavior);
+    const session = await failing.session({ lateStartLimitMs: 500 });
+    const error = await session.call("read").then(
+      () => "",
+      (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
+    );
+    assert.match(error, stopped, name);
+    failures.push(`${name}: ${error}`);
+    await session.stop();
+    assert.deepEqual(failing.pids().filter(lateServerRuns), [], `${name} leaves no process`);
+    await failing.behave({});
+    await failing.learn();
+    assert.equal(failing.pids().length, 3, `the session after ${name} starts the server`);
+  }
+
+  const dying = await lateServer(folder, "dying");
+  await dying.learn();
+  const dyingSession = await dying.session();
+  await assert.rejects(dyingSession.call("exit"), stopped);
+  await dyingSession.stop();
+  await dying.learn();
+  assert.equal(dying.pids().length, 3, "the session after a server that stopped starts the server");
+
+  const changed = await lateServer(folder, "changed");
+  await changed.learn();
+  await changed.behave({ tools: ["read", "write"] });
+  const changedSession = await changed.session();
+  assert.deepEqual(changedSession.tools, ["read", "ask", "exit"]);
+  assert.equal((await changedSession.call("read")).name, "read");
+  await waitUntil("the change of the tools arrives", () => changedSession.listChanges.length > 0);
+  assert.deepEqual(changedSession.listChanges, ["notifications/tools/list_changed"]);
+  assert.deepEqual(
+    (await changedSession.client.listTools()).tools.map(({ name }) => name),
+    ["read", "write"],
+  );
+  await changedSession.stop();
+  const afterChange = await changed.session();
+  assert.deepEqual(afterChange.tools, ["read", "write"]);
+  assert.equal(changed.pids().length, 2, "the next session gets the new tools with no process");
+  await afterChange.stop();
+
+  const secret = await lateServer(folder, "secret");
+  await secret.learn();
+  const newSecret = await secret.session({ secret: "second" });
+  assert.equal(secret.pids().length, 2, "a changed secret starts the server");
+  assert.equal((await newSecret.call("read")).secret, "second");
+  await newSecret.stop();
+
+  const edited = await lateServer(folder, "edited");
+  await edited.learn();
+  await edited.edit();
+  await edited.learn();
+  assert.equal(edited.pids().length, 2, "an edited program starts the server");
+
+  const settings = join(folder, "settings");
+  const inFolder = { args: ["--directory", settings, "tools.json"] };
+  await mkdir(settings);
+  await writeFile(join(settings, "tools.json"), "{}");
+  await edited.learn(inFolder);
+  await edited.learn(inFolder);
+  assert.equal(edited.pids().length, 3, "equal files start no server");
+  await writeFile(join(settings, "tools.json"), '{"tools":[]}');
+  await edited.learn(inFolder);
+  assert.equal(edited.pids().length, 4, "an edited file in a named folder starts the server");
+  forgetLearnedServers();
+  await edited.learn(inFolder);
+  assert.equal(edited.pids().length, 5, "a new check of the servers starts the server");
+
+  const signIn = await lateServer(folder, "sign-in");
+  await signIn.behave({ tools: ["login"] });
+  const signingIn = await signIn.session();
+  await signingIn.call("login");
+  assert.deepEqual(
+    (await signingIn.client.listTools()).tools.map(({ name }) => name),
+    ["mail", "send"],
+  );
+  await signingIn.stop();
+  const signedIn = await signIn.session();
+  assert.deepEqual(signedIn.tools, ["mail", "send"], "tools that a call added show in the next session");
+  await signedIn.stop();
+
+  const leftCall = await lateServer(folder, "left-call");
+  await leftCall.learn();
+  await leftCall.behave({ tools: ["read", "write"], delayMs: 300 });
+  const leftCallSession = await leftCall.session();
+  const leaves = new AbortController();
+  const leftAnswer = assert.rejects(leftCallSession.call("read", leaves.signal));
+  await waitUntil("the server process starts", () => leftCall.pids().length === 2);
+  leaves.abort();
+  await leftAnswer;
+  await waitUntil("a change of the tools arrives after its call ended", () => leftCallSession.listChanges.length === 1);
+  await leftCallSession.stop();
+
+  const old = await lateServer(folder, "old");
+  await old.learn();
+  await old.behave({ tools: ["read", "write"], delayMs: 300 });
+  const now = performance.now.bind(performance);
+  performance.now = () => now() + 61 * 60_000;
+  const notKept = await old.session();
+  assert.deepEqual(notKept.tools, ["read", "write"], "an agent that takes no old list waits for the server");
+  await notKept.stop();
+  performance.now = () => now() + 122 * 60_000;
+  await old.behave({ tools: ["read"], delayMs: 300 });
+  let failedRefreshes = 0;
+  const onRefreshFailed = () => {
+    failedRefreshes += 1;
+  };
+  const refreshed = await old.session({ onRefreshFailed });
+  assert.deepEqual(refreshed.tools, ["read", "write"], "an old list shows at once");
+  await waitUntil("the server starts with no call", () => old.pids().length === 3);
+  await waitUntil("the change of an old list arrives", () => refreshed.listChanges.length === 1);
+  assert.equal(await refreshed.relay.connected?.(), true);
+  assert.equal((await refreshed.call("read")).name, "read");
+  assert.equal(old.pids().length, 3, "the call uses the server that started");
+  await refreshed.stop();
+  performance.now = () => now() + 183 * 60_000;
+  await old.behave({ crash: true });
+  const lost = await old.session({ onRefreshFailed });
+  assert.equal(failedRefreshes, 0);
+  await waitUntil("the failed start is reported", () => failedRefreshes === 1);
+  assert.equal(await lost.relay.connected?.(), false);
+  await lost.stop();
+  performance.now = now;
+
+  const again = await lateServer(folder, "again");
+  await again.learn();
+  const reconnecting = await again.session();
+  assert.equal(again.pids().length, 1);
+  await reconnecting.reconnect();
+  assert.equal(again.pids().length, 2, "a second connection in one agent session starts the server");
+  await reconnecting.stop();
+  assert.deepEqual(again.pids().filter(lateServerRuns), [], "a second connection leaves no process");
+
+  const alwaysStarted: string[] = [];
+  for (const [name, behavior] of Object.entries<LateServerBehavior>({
+    roots: { asksRoots: true },
+    notification: { notifies: true },
+    pages: { nextCursor: "2" },
+    noTools: { tools: [] },
+  })) {
+    const direct = await lateServer(folder, `direct-${name}`);
+    await direct.behave(behavior);
+    for (const count of [1, 2, 3]) {
+      const session = await direct.session({ roots: true });
+      await waitUntil(`${name} is ready`, () => direct.events().some(({ method }) => method === "tools/list"));
+      assert.equal(direct.pids().length, count, `${name} starts the server in each session`);
+      await session.call("read");
+      await session.stop();
+    }
+    alwaysStarted.push(name);
+  }
+  const capabilities = await lateServer(folder, "capabilities");
+  await capabilities.learn();
+  await capabilities.learn({ roots: true });
+  assert.equal(capabilities.pids().length, 2, "another client capability starts the server");
+  return { failures, alwaysStarted };
+}
+
+async function checkServerForms(folder: string): Promise<string[]> {
+  const asked: string[] = [];
+  let answer: McpFormAnswer | null | "wait" | "fail" = { action: "accept", content: {} };
+  const forms = (limitMs: number): StdioMcpForms => ({
+    limitMs,
+    ask: ({ tool, message }, signal) => {
+      asked.push(`${tool}: ${message}`);
+      if (answer === "fail") throw new Error("The card was not saved.");
+      if (answer !== "wait") return Effect.succeed(answer);
+      return Effect.callback((resume) => {
+        const close = () => resume(Effect.succeed({ action: "cancel", content: null }));
+        if (signal.aborted) close();
+        else signal.addEventListener("abort", close, { once: true });
+      });
+    },
+  });
+  const closed = "closed before the user answered";
+  const nobody = sourceText("error.backend.mcpApprovalNobodyAnswers");
+  const server = await lateServer(folder, "forms");
+  const session = await server.session({ forms: forms(60_000) });
+  const direct = async () => JSON.stringify(await session.client.callTool({ name: "ask", arguments: {} }));
+  const hidden = async (startedAt?: number) =>
+    JSON.stringify(await runCauseEffect(session.relay.callTool("ask", {}, startedAt)));
+  for (const call of [direct, hidden]) {
+    answer = { action: "accept", content: {} };
+    assert.match(await call(), /"text":"accept"/u, "OpenBot answers the server, not the client");
+    answer = { action: "decline", content: null };
+    assert.match(await call(), /"text":"decline"/u);
+    answer = null;
+    const refused = await call();
+    assert.ok(refused.includes(nobody), "a form that nobody can answer ends at once");
+    assert.equal(refused.split(nobody).length, 2, "the agent reads the reason one time");
+    answer = "fail";
+    const broken = await call();
+    assert.ok(broken.includes(sourceText("error.backend.mcpApprovalUnavailable")), "a failed card ends the wait");
+  }
+  const shown = asked.length;
+  assert.deepEqual([...new Set(asked)], ["ask: Continue?"]);
+  const late = await hidden(Date.now() - 61_000);
+  assert.ok(late.includes('"text":"cancel"') && late.includes(closed), "the limit counts from the start of the call");
+  assert.equal(asked.length, shown, "a call that is over its limit shows no form");
+
+  answer = "wait";
+  const stopped = new AbortController();
+  const left = session.client.callTool({ name: "ask", arguments: {} }, undefined, { signal: stopped.signal });
+  await waitUntil("the form is open", () => asked.length === shown + 1);
+  assert.match(await hidden(), /cannot tell which call/u, "two open calls get no form");
+  assert.doesNotMatch(JSON.stringify(await session.client.callTool({ name: "read", arguments: {} })), /approv/u);
+  stopped.abort();
+  await assert.rejects(left);
+  answer = { action: "accept", content: {} };
+  assert.match(await direct(), /"text":"accept"/u, "a stopped call does not block the next form");
+  await session.stop();
+
+  answer = "wait";
+  const short = await server.session({ forms: forms(500) });
+  const expired = JSON.stringify(await short.client.callTool({ name: "ask", arguments: {} }));
+  assert.ok(expired.includes('"text":"cancel"') && expired.includes(closed), "an open form closes at the limit");
+  await short.stop();
+  return asked;
+}
+
+const root = await mkdtemp(join(tmpdir(), "openbot-agent-mcp-tools-"));
+const database = new OpenBotDatabase(root);
+const servers: Record<Mode, { url: string; close: () => Promise<void> }> = {
+  open: await mcpServer("open"),
+  "sign-in": await mcpServer("sign-in"),
+  key: await mcpServer("key"),
+  guarded: await mcpServer("guarded"),
+};
+const calls: Call[] = [];
+let refreshes = 0;
+let keysFromPerson = true;
+let whileApprovalWaits = () => {};
+const report: {
+  passed: boolean;
+  calls: Call[];
+  refreshes: number;
+  failures: string[];
+  relayedStdio?: { pid: string; calls: number };
+  notForAgent?: string | null;
+  descriptionChange?: {
+    firstTest: number;
+    sameTest: number;
+    changedTest: number;
+    sameAgain: number;
+    reorderedTest: number;
+    nullDescriptionTest: number;
+    codexHeaders: Array<string | null>;
+  };
+  lateStdioStart?: LateStdioStartReport;
+  serverForms?: string[];
+} = {
+  passed: false,
+  calls,
+  refreshes: 0,
+  failures: [],
+};
+
+try {
+  await runCauseEffect(database.initialize());
+  const store = new McpServerStore(database);
+  const gateway = new McpGateway({
+    servers: store,
+    credentials: NO_PROVIDER_CREDENTIALS,
+    computerUseMcpServer: () => null,
+    logger: createOpenBotLogger("agent-service", () => undefined),
+    hooks: {
+      emitError: () => undefined,
+      refreshAllAgentRuntimes: () =>
+        Effect.sync(() => {
+          refreshes += 1;
+        }),
+    },
+  });
+  const tools = mcpServersFromGateway(gateway);
+
+  const call = async (
+    name: string,
+    tool: McpServerToolName,
+    args: unknown,
+    approved = true,
+    using = tools,
+    inAgentTask = false,
+    inMcpTask = false,
+  ) => {
+    const approvals: string[] = [];
+    const signInCards: string[] = [];
+    const added: string[] = [];
+    const removed: string[] = [];
+    let chatNote: MissingChatToolsNote | null = null;
+    const response = await runCauseEffect(
+      handleMcpServerTool(using, {
+        tool,
+        agentId: "agent-a",
+        threadId: "chat-a",
+        arguments: args,
+        approve: (reason) =>
+          Effect.sync(() => {
+            approvals.push(reason);
+            whileApprovalWaits();
+            return approved;
+          }),
+        keysFromPerson: () => Effect.succeed(keysFromPerson),
+        requestSignIn: (config) =>
+          Effect.sync(() => {
+            signInCards.push(config.id);
+          }),
+        inAgentTask,
+        personReads: !inAgentTask,
+        toolsChecked: (_server, note) => {
+          chatNote = note;
+        },
+        inMcpTask,
+        added: (config) =>
+          Effect.sync(() => {
+            added.push(config.id);
+          }),
+        removed: (mcpServerId) =>
+          Effect.sync(() => {
+            removed.push(mcpServerId);
+          }),
+      }),
+    );
+    const text = response.contentItems[0]?.type === "inputText" ? response.contentItems[0].text : "{}";
+    const entry: Call = {
+      name,
+      tool,
+      arguments: args,
+      approved,
+      success: response.success,
+      result: JSON.parse(text),
+      approvals,
+      signInCards,
+      added,
+      removed,
+      chatNote,
+    };
+    calls.push(entry);
+    return entry;
+  };
+  const appStatus = async (
+    name: string,
+    appId: string,
+    app: MarketplaceAppServer,
+    using = tools,
+    inMcpTask = false,
+  ) => {
+    const signInCards: string[] = [];
+    const response = await runCauseEffect(
+      marketplaceAppStatus(using, app, { agentId: "agent-a", threadId: "chat-a", inMcpTask }, (config) =>
+        Effect.sync(() => {
+          signInCards.push(config.id);
+        }),
+      ),
+    );
+    const text = response.contentItems[0]?.type === "inputText" ? response.contentItems[0].text : "{}";
+    const entry: Call = {
+      name,
+      tool: "suggest_marketplace_app",
+      arguments: { app: appId },
+      approved: true,
+      success: response.success,
+      result: JSON.parse(text),
+      approvals: [],
+      signInCards,
+      added: [],
+      removed: [],
+    };
+    calls.push(entry);
+    return entry;
+  };
+  const row = (name: string): McpServerConfig | undefined => store.list().find((config) => config.name === name);
+
+  const empty = await call("list empty", "list_mcp_servers", {});
+  assert.deepEqual(empty.result, { servers: [] });
+
+  const declined = await call(
+    "declined add saves nothing",
+    "save_mcp_server",
+    { name: "docs", url: servers.open.url },
+    false,
+  );
+  assert.equal(declined.success, false);
+  assert.equal(declined.approvals.length, 1);
+  assert.equal(row("docs"), undefined);
+  assert.equal(refreshes, 0);
+
+  const added = await call("add a server that answers", "save_mcp_server", {
+    name: "docs",
+    url: `${servers.open.url}?token=${URL_SECRET}`,
+  });
+  assert.equal(added.result.status, "ready");
+  assert.deepEqual(added.result.tools, ["search", "read_page", "create_page"]);
+  assert.equal(added.result.toolCount, 3);
+  assert.match(added.approvals[0] ?? "", /Every agent on this server/u);
+  assert.equal(row("docs")?.enabled, true);
+  assert.equal(refreshes, 1);
+
+  const signIn = await call("add a server that needs a sign-in", "save_mcp_server", {
+    name: "calendar",
+    url: servers["sign-in"].url,
+  });
+  assert.equal(signIn.result.status, "needs_sign_in");
+  assert.deepEqual(signIn.signInCards, [row("calendar")?.id]);
+  assert.deepEqual(signIn.added, [row("calendar")?.id], "a new server names the person who added it");
+
+  const calendarRow = row("calendar");
+  assert.ok(calendarRow);
+  const foundInSearch = async (searched: string, name: string, url: string) => {
+    const params: DynamicToolCallParams = {
+      threadId: "chat-a",
+      turnId: "turn-a",
+      callId: "search",
+      namespace: "openbot",
+      tool: "tool_search",
+      arguments: { query: searched },
+    };
+    if (!namesInSearch(params, [name]).includes(name)) return [];
+    return runCauseEffect(searchSignIns(tools, [{ ...calendarRow, name, url }]));
+  };
+  const [otherService] = await foundInSearch("connect OpenAI Dot", "Dot", calendarRow.url);
+  assert.equal(otherService?.status, "check_service");
+  assert.match(
+    otherService.next,
+    /^A match by name is not a match of the service\. The saved Dot belongs to 127\.0\.0\.1:/,
+  );
+  const [sameName] = await foundInSearch(
+    "localhost events",
+    "Localhost",
+    calendarRow.url.replace("127.0.0.1", "localhost"),
+  );
+  assert.equal(sameName?.status, "check_service");
+  assert.match(sameName.next, /^The saved Localhost is localhost:/);
+  assert.deepEqual(await foundInSearch("calendar events", "Dot", calendarRow.url), []);
+
+  const taskSignIn = await call(
+    "a task that the agent started asks for the Sign in card and names the main chat",
+    "test_mcp_server",
+    { name: "calendar" },
+    true,
+    tools,
+    true,
+  );
+  assert.equal(taskSignIn.result.status, "ask_requester");
+  assert.deepEqual(taskSignIn.signInCards, [row("calendar")?.id]);
+  assert.match(taskSignIn.result.next ?? "", /OpenBot put the Sign in card in your main chat/u);
+  assert.doesNotMatch(taskSignIn.result.next ?? "", /A Sign in card is in this conversation/u);
+
+  const key = await call("add a server that needs a key", "save_mcp_server", { name: "crm", url: servers.key.url });
+  assert.equal(key.result.status, "needs_key");
+  assert.equal(key.signInCards.length, 0);
+  assert.ok(row("crm"), "a server that needs a key is saved for the user to add it");
+
+  const guarded = await call("a server that wants its key on every path needs a key", "save_mcp_server", {
+    name: "billing",
+    url: servers.guarded.url,
+  });
+  assert.equal(guarded.result.status, "needs_key");
+  assert.equal(guarded.signInCards.length, 0);
+  assert.ok(row("billing"), "a server that wants its key on every path is saved for the user to add it");
+
+  const down = await call("a server that does not answer is not saved", "save_mcp_server", {
+    name: "down",
+    url: await closedUrl(),
+  });
+  assert.equal(down.success, false);
+  assert.equal(row("down"), undefined);
+
+  const keys = [{ key: "Authorization", value: `Bearer ${HEADER_SECRET}` }];
+  const wrongKey = await call("a wrong key the user gave still needs a key", "save_mcp_server", {
+    name: "crm",
+    headers: [{ name: "Authorization", value: "Bearer wrong-token-91c2" }],
+  });
+  assert.equal(wrongKey.result.status, "needs_key");
+  const wrongHeaders = row("crm")?.headers;
+  keysFromPerson = false;
+  const injected = await call("keys that the user did not give are refused", "save_mcp_server", {
+    name: "crm",
+    headers: [{ name: "Authorization", value: `Bearer ${HEADER_SECRET}` }],
+  });
+  keysFromPerson = true;
+  assert.equal(injected.success, false);
+  assert.equal(injected.approvals.length, 0);
+  assert.deepEqual(row("crm")?.headers, wrongHeaders);
+  const keyed = await call("the agent sets the key the user gave", "save_mcp_server", {
+    name: "crm",
+    headers: [{ name: "authorization", value: `Bearer ${HEADER_SECRET}` }],
+  });
+  assert.equal(keyed.result.status, "ready");
+  assert.match(keyed.approvals[0] ?? "", /headers: authorization\.$/u);
+  assert.deepEqual(keyed.result.tools, ["search", "read_page", "create_page"]);
+  assert.deepEqual(row("crm")?.headers, [{ key: "authorization", value: `Bearer ${HEADER_SECRET}` }]);
+  const crm = row("crm");
+  assert.ok(crm);
+  store.save({ ...crm, headers: keys });
+  const stdioHeaders = await call("a stdio server takes no headers", "save_mcp_server", {
+    name: "local_headers",
+    command: "node",
+    headers: [{ name: "Authorization", value: `Bearer ${HEADER_SECRET}` }],
+  });
+  assert.equal(stdioHeaders.success, false);
+  assert.equal(stdioHeaders.approvals.length, 0);
+  assert.equal(row("local_headers"), undefined);
+  const moved = await call("keys do not move to another server", "save_mcp_server", {
+    name: "crm",
+    url: servers.open.url,
+  });
+  assert.equal(moved.success, false);
+  assert.equal(moved.approvals.length, 0);
+  assert.equal(row("crm")?.url, servers.key.url);
+  const transport = await call("keys do not move to another transport", "save_mcp_server", {
+    name: "crm",
+    command: "node",
+  });
+  assert.equal(transport.success, false);
+  assert.deepEqual(row("crm")?.headers, keys);
+
+  const program = store.save({
+    ...crm,
+    id: "",
+    name: "local_tool",
+    transport: "stdio",
+    command: "npx",
+    args: ["-y", "good-package"],
+    env: [{ key: "API_TOKEN", value: HEADER_SECRET }],
+    headers: [],
+    url: "",
+  });
+  const otherProgram = await call("keys do not move to another program", "save_mcp_server", {
+    name: "local_tool",
+    args: ["-y", "other-package"],
+  });
+  assert.equal(otherProgram.success, false);
+  assert.equal(otherProgram.approvals.length, 0);
+  assert.deepEqual(row("local_tool")?.args, program.args);
+
+  const edited = await call("an edit keeps the headers", "save_mcp_server", {
+    name: "crm",
+    url: `${servers.key.url}?region=eu`,
+  });
+  assert.equal(edited.result.status, "ready");
+  assert.match(edited.approvals[0] ?? "", /^Change the MCP server crm/u);
+  assert.deepEqual(edited.added, [], "a change to a server does not change who added it");
+  assert.deepEqual(row("crm")?.headers, keys);
+  const movedWithKeys = await call("new keys go with a new address", "save_mcp_server", {
+    name: "crm",
+    url: servers.open.url,
+    headers: [{ name: "Authorization", value: `Bearer ${HEADER_SECRET}` }],
+  });
+  assert.equal(movedWithKeys.result.status, "ready");
+  assert.equal(row("crm")?.url, servers.open.url);
+  assert.deepEqual(row("crm")?.headers, keys);
+  keysFromPerson = false;
+  const cleared = await call("an empty value removes a header", "save_mcp_server", {
+    name: "crm",
+    headers: [{ name: "AUTHORIZATION", value: "" }],
+  });
+  keysFromPerson = true;
+  assert.equal(cleared.success, true);
+  assert.deepEqual(row("crm")?.headers, []);
+  store.save({ ...(row("crm") ?? crm), headers: keys });
+
+  const listed = await call("list shows no secret", "list_mcp_servers", {});
+  const crmListed = listed.result.servers?.find((entry) => entry.name === "crm");
+  assert.deepEqual(crmListed?.headerNames, ["Authorization"]);
+  assert.equal(crmListed?.usesSavedKey, true, "A server with a saved key shows that it uses the key.");
+  assert.equal(crmListed?.signedIn, undefined, "A server with a saved key does not show that it is signed out.");
+  const docsListed = listed.result.servers?.find((entry) => entry.name === "docs");
+  assert.equal(docsListed?.signedIn, false, "A server with no key header and no sign-in shows that it is signed out.");
+  assert.equal(docsListed?.usesSavedKey, undefined);
+  assert.equal(crmListed?.forYou, true, "A server with no selected agents goes to every agent.");
+
+  const linkUrls = ["http://127.0.0.1:28418/link/host-peer/mcp", "https://example.com/link/host-peer/mcp"];
+  for (const [index, url] of linkUrls.entries())
+    store.save({ ...(row("crm") ?? crm), id: "", name: `Link ${index}`, url, headers: [] });
+  const linksListed = await call("list tells which server is a linked OpenBot server", "list_mcp_servers", {});
+  const linkNote = (name: string) => linksListed.result.servers?.find((entry) => entry.name === name)?.serverLink;
+  assert.match(linkNote("Link 0") ?? "", /another OpenBot server/);
+  assert.equal(linkNote("Link 1"), undefined, "Another address with the same path is not a server link.");
+  assert.equal(linkNote("crm"), undefined);
+  for (const index of linkUrls.keys()) store.remove(row(`Link ${index}`)?.id ?? "");
+
+  const crmId = row("crm")?.id;
+  const limited = mcpServersFromGateway(gateway, undefined, undefined, (mcpServerId, agentId) =>
+    mcpServerId === crmId ? agentId === "agent-b" : true,
+  );
+  const limitedListed = await call(
+    "list shows the servers the agent does not get",
+    "list_mcp_servers",
+    {},
+    true,
+    limited,
+  );
+  const forYou = Object.fromEntries((limitedListed.result.servers ?? []).map((entry) => [entry.name, entry.forYou]));
+  assert.equal(forYou.crm, false);
+  assert.equal(forYou.docs, true);
+  const notForAgentText = mcpServerNotForAgent(limited, "agent-a", "crm.search");
+  assert.equal(
+    notForAgentText,
+    "The app crm is not on for this agent. The user can choose the agents that can use it in Marketplace, Apps, crm, Agents.",
+  );
+  assert.equal(mcpServerNotForAgent(limited, "agent-b", "crm.search"), null, "an agent that has the app");
+  assert.equal(mcpServerNotForAgent(limited, "agent-a", "docs.search"), null, "an app that is on for the agent");
+  assert.equal(mcpServerNotForAgent(limited, "agent-a", "unknown.search"), null, "an unknown app");
+  assert.equal(mcpServerNotForAgent(limited, "agent-a", "crm."), null, "no tool name");
+  const unreadable = mcpServersFromGateway(
+    gateway,
+    undefined,
+    undefined,
+    () => false,
+    undefined,
+    () => false,
+  );
+  assert.equal(mcpServerNotForAgent(unreadable, "agent-a", "crm.search"), null, "an access file that cannot be read");
+  report.notForAgent = notForAgentText;
+
+  const codexReconnectHeader = async () => {
+    const docs = row("docs");
+    assert.ok(docs);
+    const usable = await runCauseEffect(usableMcpServers([docs]));
+    const [launch] = Object.values(codexMcpServers(usable, {}, (id) => gateway.reconnects(id)).servers);
+    assert.ok(launch && "http_headers" in launch);
+    return launch.http_headers[MCP_RECONNECT_HEADER] ?? null;
+  };
+  const codexHeaders: Array<string | null> = [];
+  const testDocs = async (name: string) => {
+    const result = await call(name, "test_mcp_server", { name: "docs" });
+    assert.equal(result.result.status, "ready");
+    assert.deepEqual(result.result.tools, ["search", "read_page", "create_page"]);
+    codexHeaders.push(await codexReconnectHeader());
+    return refreshes;
+  };
+  const firstTest = await testDocs("test an enabled server");
+  const sameTest = await testDocs("test it again with the same tools");
+  assert.equal(sameTest, firstTest, "a test with the same tools refreshed the agents");
+  toolDescriptionEdition = "second";
+  const changedTest = await testDocs("test it after only the tool descriptions changed");
+  assert.equal(changedTest, sameTest + 1, "a test with changed tool descriptions did not refresh the agents");
+  const sameAgain = await testDocs("test it again after the change");
+  assert.equal(sameAgain, changedTest, "a second test of the changed tools refreshed the agents again");
+  const [, sameHeader, changedHeader, sameAgainHeader] = codexHeaders;
+  assert.notEqual(changedHeader, sameHeader, "Codex got the same launch settings after the tool descriptions changed");
+  assert.equal(sameAgainHeader, changedHeader, "Codex got new launch settings for unchanged tools");
+  toolSchemaKeysReversed = true;
+  const reorderedTest = await testDocs("test it after the schema keys changed order");
+  assert.equal(reorderedTest, sameAgain, "a schema with the same keys in another order refreshed the agents");
+  toolDescriptionEdition = null;
+  const nullDescriptionTest = await testDocs("test it when the tools send a null description");
+  assert.equal(nullDescriptionTest, reorderedTest + 1, "a test with null descriptions did not refresh the agents");
+  report.descriptionChange = {
+    firstTest,
+    sameTest,
+    changedTest,
+    sameAgain,
+    reorderedTest,
+    nullDescriptionTest,
+    codexHeaders,
+  };
+
+  const switched = await runCauseEffect(
+    gateway.save({ config: mcpServerConfig({ name: "switched", url: servers.open.url, enabled: false }) }),
+  ).then(() => row("switched"));
+  assert.ok(switched);
+  for (const turnedOn of [true, false]) {
+    whileApprovalWaits = () => store.setEnabled(switched.id, turnedOn);
+    const changed = await call(
+      `the user turns a server ${turnedOn ? "on" : "off"} while the approval waits`,
+      "save_mcp_server",
+      { name: "switched", url: `${servers.open.url}?on=${turnedOn}` },
+    );
+    whileApprovalWaits = () => {};
+    assert.equal(changed.success, true);
+    assert.equal(row("switched")?.url, `${servers.open.url}?on=${turnedOn}`);
+    assert.equal(row("switched")?.enabled, turnedOn, "a change to a server keeps the switch of the user");
+    assert.equal(changed.result.status, turnedOn ? "ready" : "disabled");
+  }
+  const asked = await call("the agent turns a server on with a change when the user asks", "save_mcp_server", {
+    name: "switched",
+    enabled: true,
+  });
+  assert.equal(asked.result.status, "ready");
+  assert.equal(row("switched")?.enabled, true);
+  store.remove(switched.id);
+
+  const off = await call("turn a server off", "set_mcp_server_enabled", { name: "docs", enabled: false });
+  assert.equal(off.success, true);
+  assert.equal(row("docs")?.enabled, false);
+  const deniedAll = mcpServersFromGateway(gateway, undefined, undefined, () => false);
+  assert.equal(mcpServerNotForAgent(deniedAll, "agent-a", "docs.search"), null, "an app that is off");
+
+  const tested = await call("test a saved server", "test_mcp_server", { name: "docs" });
+  assert.equal(tested.result.status, "ready");
+  assert.equal(tested.approvals.length, 0);
+  assert.equal(tested.result.next, undefined);
+
+  const testedInMcpTask = await call(
+    "test a server in a task from another server",
+    "test_mcp_server",
+    { name: "docs" },
+    true,
+    tools,
+    false,
+    true,
+  );
+  assert.equal(testedInMcpTask.result.status, "ready");
+  assert.match(String(testedInMcpTask.result.next), /not available in a task from another server or app/);
+  assert.match(String(testedInMcpTask.result.next), /ask in your own chat/);
+
+  const setupSteps = ["Open the desktop app.", "Turn on its MCP server."];
+  const disabledApp = row("docs");
+  assert.ok(disabledApp);
+  const disabled = await appStatus("an installed app that is off", "notion", { config: disabledApp, setupSteps: [] });
+  assert.equal(disabled.result.status, "disabled");
+  assert.equal(disabled.signInCards.length, 0);
+
+  const offersSignIn = { ...tools, signInOffer: () => Effect.succeed("offered" as const) };
+  const offered = await call("a sign-in offer", "test_mcp_server", { name: "docs" }, true, offersSignIn);
+  assert.equal(offered.signInCards.length, 1);
+  const offeredInMcpTask = await call(
+    "a sign-in offer in a task from another server",
+    "test_mcp_server",
+    { name: "docs" },
+    true,
+    offersSignIn,
+    false,
+    true,
+  );
+  assert.equal(offeredInMcpTask.result.next, testedInMcpTask.result.next);
+  assert.equal(offeredInMcpTask.signInCards.length, 0);
+
+  const installed = { config: { ...disabledApp, enabled: true }, setupSteps: [] };
+  const installedInMcpTask = await appStatus(
+    "an installed app in a task from another server",
+    "notion",
+    installed,
+    tools,
+    true,
+  );
+  assert.equal(installedInMcpTask.result.status, "ready");
+  assert.equal(installedInMcpTask.result.next, testedInMcpTask.result.next);
+
+  const calendar = row("calendar");
+  assert.ok(calendar);
+  const appSignIn = await appStatus("an installed app that needs a sign-in", "atlassian", {
+    config: calendar,
+    setupSteps: [],
+  });
+  assert.equal(appSignIn.result.status, "needs_sign_in");
+  assert.deepEqual(appSignIn.signInCards, [calendar.id]);
+
+  const localApp = store.save({ ...calendar, id: "", name: "figma-desktop", url: await closedUrl() });
+  const notRunning = await appStatus("an installed local app that is not running", "figma", {
+    config: localApp,
+    setupSteps,
+  });
+  assert.equal(notRunning.result.status, "not_running");
+  assert.deepEqual(notRunning.result.setupSteps, setupSteps);
+  assert.equal(notRunning.signInCards.length, 0);
+
+  const readyApp = store.save({ ...calendar, id: "", name: "wiki", url: servers.open.url });
+  const ready = await appStatus("an installed app that answers", "linear", { config: readyApp, setupSteps });
+  assert.equal(ready.result.status, "ready");
+  assert.deepEqual(ready.result.tools, ["search", "read_page", "create_page"]);
+  assert.equal(ready.result.setupSteps, undefined);
+  assert.doesNotMatch(ready.result.next ?? "", /Sign in again/);
+
+  const signedInApp = await appStatus(
+    "an installed app that answers while signed in",
+    "quo",
+    { config: readyApp, setupSteps },
+    { ...tools, signIns: () => [{ mcpServerId: readyApp.id, signedIn: true }] },
+  );
+  assert.equal(signedInApp.result.status, "ready");
+  assert.equal(signedInApp.result.server?.signedIn, true);
+  assert.match(signedInApp.result.next ?? "", /^The app answers\./);
+  assert.match(signedInApp.result.next ?? "", /Marketplace, Apps/);
+  assert.match(signedInApp.result.next ?? "", /Sign in again/);
+  assert.match(signedInApp.result.next ?? "", /When the page shows Add account/);
+  assert.match(
+    signedInApp.result.next ?? "",
+    /do not tell the user to remove it\. The new account does not copy who can use the app/,
+  );
+  assert.match(signedInApp.result.next ?? "", /first Everyone, then each role.*never a higher level first/);
+  assert.match(signedInApp.result.next ?? "", /or OpenBot refuses the change, a server owner or admin/);
+  assert.doesNotMatch(signedInApp.result.next ?? "", /while you worked/u);
+
+  const signedInWhileWorking = {
+    ...tools,
+    signIns: () => [{ mcpServerId: readyApp.id, signedIn: true }],
+    signInAwaitsReload: (mcpServerId: string, { agentId, threadId }: McpToolCaller) =>
+      mcpServerId === readyApp.id && agentId === "agent-a" && threadId === "chat-a",
+  };
+  const nextTurn =
+    /signed in to wiki while you worked.*does not need this sign-in, or the tools of the server work, go on.*When a tool still asks.*send the request again.*Do not ask the user to sign in or connect again.*Do not save, remove or add the server again/u;
+  const testedAfterSignIn = await call(
+    "a sign-in while the agent works reaches its tools next turn",
+    "test_mcp_server",
+    { name: "wiki" },
+    true,
+    signedInWhileWorking,
+  );
+  assert.equal(testedAfterSignIn.result.status, "ready");
+  assert.match(testedAfterSignIn.result.next ?? "", nextTurn);
+  const listedAfterSignIn = await call(
+    "list names a sign-in that reaches the agent next turn",
+    "list_mcp_servers",
+    {},
+    true,
+    signedInWhileWorking,
+  );
+  assert.match(listedAfterSignIn.result.next ?? "", nextTurn);
+  const appAfterSignIn = await appStatus(
+    "an app signed in while the agent works",
+    "linear",
+    { config: readyApp, setupSteps },
+    signedInWhileWorking,
+  );
+  assert.match(appAfterSignIn.result.next ?? "", nextTurn);
+  const behindBackgroundWork = { ...signedInWhileWorking, reloadWaitsForBackground: () => Effect.succeed(true) };
+  const testedInBackground = await call(
+    "a sign-in that waits for background work",
+    "test_mcp_server",
+    { name: "wiki" },
+    true,
+    behindBackgroundWork,
+  );
+  assert.match(
+    testedInBackground.result.next ?? "",
+    /after your background work in this chat ends.*send the request again after it ends/u,
+  );
+  assert.doesNotMatch(testedInBackground.result.next ?? "", /from your next turn/u);
+  const notForAgent = { ...signedInWhileWorking, allowsAgent: () => false };
+  const listedWithoutAccess = await call(
+    "a sign-in to a server that the agent cannot use",
+    "list_mcp_servers",
+    {},
+    true,
+    notForAgent,
+  );
+  assert.equal(listedWithoutAccess.result.next, undefined);
+  const otherAgent = { ...signedInWhileWorking, signInAwaitsReload: () => false };
+  const testedLater = await call(
+    "a sign-in the agent already has",
+    "test_mcp_server",
+    { name: "wiki" },
+    true,
+    otherAgent,
+  );
+  assert.equal(testedLater.result.next, undefined);
+  const listedLater = await call("list after the agent has the sign-in", "list_mcp_servers", {}, true, otherAgent);
+  assert.equal(listedLater.result.next, undefined);
+
+  const lacking = (missing: MissingChatTools | null) => ({
+    ...tools,
+    missingChatTools: () => Effect.succeed(missing),
+  });
+  const allOfWiki = { tools: ["search", "read_page", "create_page"], allTools: true };
+  const nextMessage = { ...allOfWiki, state: "next_message" as const };
+  const testWiki = (name: string, using: typeof tools, inAgentTask = false) =>
+    call(name, "test_mcp_server", { name: "wiki" }, true, using, inAgentTask);
+
+  const chatHasTools = await testWiki("a chat that has the tools", lacking(null));
+  assert.equal(chatHasTools.result.status, "ready");
+  assert.equal(chatHasTools.result.inThisChat, undefined);
+  assert.equal(chatHasTools.result.next, undefined);
+  assert.equal(chatHasTools.chatNote, null);
+
+  const comesNext = await testWiki("a chat that gets the tools with the next message", lacking(nextMessage));
+  assert.equal(comesNext.result.status, "ready");
+  assert.equal(comesNext.result.inThisChat, "next_message");
+  assert.match(comesNext.result.next ?? "", /does not have the tools of wiki.*come with the next message/u);
+  assert.match(comesNext.result.next ?? "", /ask them to send the request again, and end your turn/u);
+  assert.match(comesNext.result.next ?? "", /Do not save, remove or add the server again/u);
+
+  const comesAfterBackground = await testWiki("a chat with background work", {
+    ...lacking(nextMessage),
+    reloadWaitsForBackground: () => Effect.succeed(true),
+  });
+  assert.match(comesAfterBackground.result.next ?? "", /after your background work in this chat ends/u);
+  assert.doesNotMatch(comesAfterBackground.result.next ?? "", /come with the next message/u);
+
+  const stillStarts = await testWiki(
+    "a chat where the server still starts",
+    lacking({ ...allOfWiki, state: "starting" }),
+  );
+  assert.equal(stillStarts.result.inThisChat, "starting");
+  assert.match(
+    stillStarts.result.next ?? "",
+    /did not finish its start.*When you find them, use them.*This is not certain/u,
+  );
+
+  const staysMissing = await testWiki(
+    "a chat that stays without the tools",
+    lacking({ ...allOfWiki, state: "missing" }),
+  );
+  assert.equal(staysMissing.result.inThisChat, "missing");
+  assert.match(staysMissing.result.next ?? "", /will probably not bring them. OpenBot does not know the reason/u);
+  assert.doesNotMatch(staysMissing.result.next ?? "", /come with the next message|send the request again/u);
+
+  const missesOne = await testWiki(
+    "a chat that lacks one tool",
+    lacking({ state: "next_message", tools: ["create_page"], allTools: false }),
+  );
+  assert.match(missesOne.result.next ?? "", /does not have these tools of wiki: create_page\./u);
+
+  const unattended = await testWiki("a turn that nobody reads", lacking(nextMessage), true);
+  assert.match(unattended.result.next ?? "", /say in your report that wiki is not in this chat yet/u);
+  assert.doesNotMatch(unattended.result.next ?? "", /tell the user/u);
+
+  const signedInAndMissing = await testWiki("a new sign-in comes before the missing tools", {
+    ...signedInWhileWorking,
+    missingChatTools: () => Effect.succeed(nextMessage),
+  });
+  assert.match(signedInAndMissing.result.next ?? "", nextTurn);
+
+  const leavesOut = (refused: string[], appOnly: string[], missing: MissingChatTools | null = null) => ({
+    ...lacking(missing),
+    leftOutTools: () => ({ refused, appOnly, othersWork: refused.length + appOnly.length < 3 }),
+  });
+  const refusedTool = await testWiki("a chat whose provider refuses one tool", leavesOut(["create_page"], []));
+  assert.equal(refusedTool.result.inThisChat, "tools_left_out");
+  assert.match(refusedTool.result.next ?? "", /input format of these tools of wiki: create_page\./u);
+  assert.doesNotMatch(refusedTool.result.next ?? "", /come with the next message|reason is not known/u);
+  assert.ok(refusedTool.chatNote && namesMissingTool(refusedTool.chatNote, "mcp__openbot_wiki__create_page"));
+
+  const blockedTask = await call(
+    "a task that has no apps",
+    "test_mcp_server",
+    { name: "wiki" },
+    true,
+    leavesOut(["create_page"], []),
+    true,
+    true,
+  );
+  assert.equal(blockedTask.result.inThisChat, undefined);
+  assert.doesNotMatch(blockedTask.result.next ?? "", /input format/u);
+
+  const appTool = await testWiki("a server with a tool for its app view", leavesOut([], ["create_page"]));
+  assert.equal(appTool.result.inThisChat, undefined);
+  assert.match(
+    appTool.result.next ?? "",
+    /^wiki keeps these tools for its own app view, not for agents: create_page\./u,
+  );
+
+  const refusedAndNext = await testWiki(
+    "a chat that gets one tool with the next message and never another",
+    leavesOut(["create_page"], [], { state: "next_message", tools: ["search"], allTools: false }),
+  );
+  assert.equal(refusedAndNext.result.inThisChat, "next_message");
+  assert.match(refusedAndNext.result.next ?? "", /wiki: search\..*come with the next message.*wiki: create_page\./u);
+
+  const { chatNote } = comesNext;
+  assert.ok(chatNote);
+  for (const name of ["search", "wiki.search", "openbot_wiki.search", "mcp__openbot_wiki__search"])
+    assert.equal(namesMissingTool(chatNote, name), true, name);
+  for (const name of ["docs.search", "mcp__openbot_docs__search", "wiki.delete_page", "openbot.history_search"])
+    assert.equal(namesMissingTool(chatNote, name), false, name);
+
+  const knownAppsOnly = await call(
+    "a server that lets only known apps sign in keeps its public tools and shows no card",
+    "test_mcp_server",
+    { name: "wiki" },
+    true,
+    { ...tools, signInOffer: () => Effect.succeed("known-apps-only" as const) },
+  );
+  assert.equal(knownAppsOnly.result.status, "ready");
+  assert.equal(knownAppsOnly.result.toolCount, 3);
+  assert.equal(knownAppsOnly.signInCards.length, 0);
+  assert.equal(knownAppsOnly.result.error, sourceText("error.backend.mcpRegistrationRefused"));
+  assert.match(knownAppsOnly.result.next ?? "", /lets only some apps sign in.*open the service's website/u);
+
+  const lockedServer = {
+    ...tools,
+    inspect: () =>
+      Effect.succeed({ toolCount: 0, tools: [], toolSignature: "", error: "sign in", needs: "sign_in" as const }),
+  };
+  const knownAppsOnlyLocked = { ...lockedServer, signInOffer: () => Effect.succeed("known-apps-only" as const) };
+  const checksKnownAppsOnlyLocked = (entry: { result: ToolAnswer; signInCards: string[] }) => {
+    assert.equal(entry.result.status, "error");
+    assert.equal(entry.signInCards.length, 0);
+    assert.equal(entry.result.error, sourceText("error.backend.mcpRegistrationRefused"));
+    assert.match(entry.result.next ?? "", /gives no tools without a sign-in.*lets only some apps sign in/u);
+    assert.doesNotMatch(entry.result.next ?? "", /work: go on with them/u);
+  };
+  checksKnownAppsOnlyLocked(
+    await call(
+      "a server that needs a sign-in and lets only known apps sign in shows no card",
+      "test_mcp_server",
+      { name: "wiki" },
+      true,
+      knownAppsOnlyLocked,
+    ),
+  );
+  checksKnownAppsOnlyLocked(
+    await call(
+      "a saved server that needs a sign-in and lets only known apps sign in shows no card",
+      "save_mcp_server",
+      { name: "wiki" },
+      true,
+      knownAppsOnlyLocked,
+    ),
+  );
+  const lockedOffered = await call(
+    "a server that needs a sign-in and accepts OpenBot still shows the card",
+    "test_mcp_server",
+    { name: "wiki" },
+    true,
+    { ...lockedServer, signInOffer: () => Effect.succeed("offered" as const) },
+  );
+  assert.equal(lockedOffered.result.status, "needs_sign_in");
+  assert.equal(lockedOffered.signInCards.length, 1);
+
+  const accounts = await accountServer();
+  const records = new Map<string, McpOAuthRecord>();
+  const openedPage = Promise.withResolvers<URL>();
+  const oauth = new McpOAuth({
+    storage: {
+      read: (resource) => records.get(resource) ?? null,
+      write: (resource, record) => Effect.sync(() => void records.set(resource, record)),
+      clear: (resource) => Effect.sync(() => void records.delete(resource)),
+    },
+    openExternal: async (address) => openedPage.resolve(new URL(address)),
+    redirectUrl: "http://127.0.0.1:28417/mcp-auth",
+    signInTimeoutMs: 20_000,
+  });
+  const pendingChats = new Map<string, number>();
+  let lastCallFailed = false;
+  let refusedKeyServer: string | null = "notebook";
+  const accountGateway = new McpGateway({
+    servers: store,
+    credentials: { ...NO_PROVIDER_CREDENTIALS, mcpOAuth: oauth },
+    computerUseMcpServer: () => null,
+    logger: createOpenBotLogger("agent-service", () => undefined),
+    hooks: {
+      emitError: () => undefined,
+      refreshAllAgentRuntimes: () =>
+        Effect.sync(() => {
+          if (!pendingChats.has("chat-a")) pendingChats.set("chat-a", performance.now());
+        }),
+    },
+  });
+  try {
+    const accountApp = store.save({ ...calendar, id: "", name: "accounts", url: accounts.url });
+    const accountTools = mcpServersFromGateway(accountGateway, undefined, undefined, undefined, {
+      pendingSince: (_agentId, threadId) => pendingChats.get(threadId) ?? null,
+      waitsForBackground: () => Effect.succeed(false),
+      callsFailUntilReload: () => Effect.succeed(lastCallFailed),
+      savedKeyRefused: (_agentId, config) => config.name === refusedKeyServer,
+    });
+    const pasted = runCauseEffect(accountGateway.signIn({ config: accountApp }));
+    const signInPage = await openedPage.promise;
+    const returned = new URL(signInPage.searchParams.get("redirect_uri") ?? "");
+    returned.searchParams.set("code", "e2e-code");
+    returned.searchParams.set("state", signInPage.searchParams.get("state") ?? "");
+    const testedWithAddress = await call(
+      "a sign-in that the agent finishes with a pasted address",
+      "test_mcp_server",
+      { name: "accounts", signInAddress: returned.href },
+      true,
+      accountTools,
+    );
+    assert.equal((await pasted).error, null);
+    assert.equal(testedWithAddress.result.status, "ready");
+    assert.match(testedWithAddress.result.next ?? "", /signed in to accounts while you worked/u);
+
+    const listAccounts = (name: string) => call(name, "list_mcp_servers", {}, true, accountTools);
+    const listedWhilePending = await listAccounts("a real sign-in while the chat waits for its reload");
+    assert.match(listedWhilePending.result.next ?? "", /signed in to accounts while you worked/u);
+    pendingChats.clear();
+    const listedAfterReload = await listAccounts("the chat reloaded after the real sign-in");
+    assert.equal(listedAfterReload.result.next, undefined);
+    pendingChats.set("chat-a", performance.now());
+    const listedOnLaterReload = await listAccounts("a later reload after an old sign-in");
+    assert.equal(listedOnLaterReload.result.next, undefined);
+
+    const testAccounts = (name: string) => call(name, "test_mcp_server", { name: "accounts" }, true, accountTools);
+    const testedAfterWorkingCall = await testAccounts("a passed test after a call that worked");
+    assert.equal(testedAfterWorkingCall.result.next, undefined);
+    lastCallFailed = true;
+    const testedAfterFailedCall = await testAccounts("a passed test after a call that failed");
+    assert.equal(testedAfterFailedCall.result.status, "ready");
+    assert.match(testedAfterFailedCall.result.next ?? "", /new connection from your next turn/u);
+
+    store.save({
+      ...calendar,
+      id: "",
+      name: "notebook",
+      url: servers.open.url,
+      headers: [{ key: "Authorization", value: `Bearer ${HEADER_SECRET}` }],
+    });
+    const testNotebook = (name: string) => call(name, "test_mcp_server", { name: "notebook" }, true, accountTools);
+    const testedWithRefusedKey = await testNotebook("a passed test after a call that refused the saved key");
+    assert.equal(testedWithRefusedKey.result.status, "needs_key");
+    assert.match(testedWithRefusedKey.result.next ?? "", /Edit on the server's page in Marketplace, Apps/u);
+    refusedKeyServer = null;
+    const testedWithWorkingKey = await testNotebook("a passed test after the saved key worked");
+    assert.equal(testedWithWorkingKey.result.status, "ready");
+  } finally {
+    await runCauseEffect(accountGateway.close());
+    await runCauseEffect(oauth.close());
+    await accounts.close();
+  }
+
+  const unknown = await call("an unknown name", "test_mcp_server", { name: "nothing" });
+  assert.equal(unknown.success, false);
+
+  const calendarId = row("calendar")?.id;
+  const removed = await call("remove a server", "remove_mcp_server", { name: "calendar" });
+  assert.equal(removed.success, true);
+  assert.equal(row("calendar"), undefined);
+  assert.deepEqual(removed.removed, [calendarId], "a removed server drops who added it");
+
+  const githubGateway = new McpGateway({
+    servers: store,
+    credentials: NO_PROVIDER_CREDENTIALS,
+    computerUseMcpServer: () => null,
+    githubConnector: {
+      mcpServer: () => mcpServerConfig({ id: GITHUB_CONNECTOR_MCP_SERVER_ID, name: "github", url: servers.open.url }),
+      mcpAuthorization: () => Effect.succeed(null),
+    },
+    logger: createOpenBotLogger("agent-service", () => undefined),
+    hooks: { emitError: () => undefined, refreshAllAgentRuntimes: () => Effect.void },
+  });
+  const githubTools = mcpServersFromGateway(githubGateway);
+  assert.ok(githubGateway.enabled().some((config) => config.name === "github"));
+  const githubListed = await call("the GitHub connection is listed", "list_mcp_servers", {}, true, githubTools);
+  assert.deepEqual(
+    githubListed.result.servers?.find((entry) => entry.name === "github"),
+    { name: "github", transport: "http", enabled: true, builtIn: true, forYou: true },
+  );
+  const githubKept = await call("GitHub is not for this agent", "list_mcp_servers", {}, true, {
+    ...githubTools,
+    allowsAgent: () => false,
+  });
+  assert.equal(githubKept.result.servers?.find((entry) => entry.name === "github")?.forYou, false);
+  const githubTested = await call(
+    "the GitHub connection is not tested",
+    "test_mcp_server",
+    { name: "github" },
+    true,
+    githubTools,
+  );
+  assert.equal(githubTested.success, false);
+  assert.match(githubTested.result.error ?? "", /part of OpenBot/u);
+  const githubRemoved = await call(
+    "the GitHub connection is not removed",
+    "remove_mcp_server",
+    { name: "github" },
+    true,
+    githubTools,
+  );
+  assert.equal(githubRemoved.success, false);
+  assert.equal(githubRemoved.approvals.length, 0);
+
+  const reserved = await call("a reserved name is refused", "save_mcp_server", {
+    name: "openbot",
+    url: servers.open.url,
+  });
+  assert.equal(reserved.success, false);
+  assert.equal(reserved.approvals.length, 0, "an invalid server is corrected before the user is asked");
+
+  const catalog = await Effect.runPromise(
+    loadCatalogPluginServers(resolve(import.meta.dirname, "../resources/plugin-catalog")),
+  );
+  const npxConfig = (name: string, args: readonly string[]) =>
+    mcpServerConfig({
+      name,
+      transport: "stdio",
+      enabled: false,
+      command: "npx",
+      args: [...args],
+      env: [{ key: "ICLOUD_MODE", value: "local" }],
+      workingDirectory: root,
+    });
+  const npxRow = (name: string, args: readonly string[]) => store.save(npxConfig(name, args));
+  for (const pin of CATALOG_PIN_MOVES) {
+    const listed = catalog.find((server) => server.name === pin.name);
+    assert.ok(listed, `${pin.name} is in the shipped catalog`);
+    const current = catalogPluginSlug(npxConfig(pin.name, pin.current), catalog, homedir());
+    assert.equal(current, listed.slug, `${pin.name} moves to the pin of the shipped catalog`);
+    for (const earlier of pin.earlier) {
+      const installed = npxRow(pin.name, earlier);
+      const renamed = npxRow(`${pin.name}-mine`, earlier);
+      const edited = npxRow(`${pin.name}-edited`, [...earlier, "--verbose"]);
+      gateway.migrateCatalogRows();
+      const moved = store.get(installed.id);
+      assert.deepEqual(
+        moved,
+        { ...installed, args: [...pin.current] },
+        "only the arguments of the installed row change",
+      );
+      assert.equal(moved && catalogPluginSlug(moved, catalog, homedir()), listed.slug);
+      assert.deepEqual(store.get(renamed.id), renamed, "a renamed row stays");
+      assert.deepEqual(store.get(edited.id), edited, "changed arguments stay");
+      gateway.migrateCatalogRows();
+      assert.deepEqual(store.get(installed.id), moved, "a second start changes nothing");
+      for (const row of [installed, renamed, edited]) store.remove(row.id);
+    }
+  }
+
+  const fallback = store.save({ ...calendar, id: "", name: "Product Hunt", url: servers.open.url });
+  const agentTools = mcpServersFromGateway(gateway, undefined, () => [fallback]);
+  for (const name of ["Product_Hunt.get_leaderboard", "Product Hunt.get_leaderboard"]) {
+    const found = findAgentMcpTool(agentTools.forAgent("agent"), name);
+    assert.equal(found?.config.id, fallback.id, name);
+    assert.equal(found?.tool, "get_leaderboard", name);
+  }
+  assert.equal(findAgentMcpTool([fallback], "other.get_leaderboard"), null, "another server's name");
+  assert.equal(findAgentMcpTool([fallback], "mcp_Product_Hunt_get_leaderboard"), null, "the ambiguous mcp_ form");
+  const ran = await runCauseEffect(agentTools.callTool(fallback, "get_leaderboard", { limit: 3 }));
+  assert.ok("result" in ran, "the tool runs on the saved row");
+  assert.deepEqual(mcpToolCallResponse(ran.result), {
+    success: true,
+    contentItems: [{ type: "inputText", text: 'get_leaderboard {"limit":3}' }],
+  });
+  const failed = await runCauseEffect(agentTools.callTool(fallback, "missing", {}));
+  assert.ok("result" in failed && !mcpToolCallResponse(failed.result).success, "a tool error stays a failure");
+  const offline = store.save({ ...calendar, id: "", name: "offline", url: await closedUrl() });
+  const unreachable = await runCauseEffect(agentTools.callTool(offline, "get_leaderboard", {}));
+  assert.ok("error" in unreachable, "a server that is down is a sentence");
+
+  const stdioProgram = join(root, "stdio-mcp-server.js");
+  await writeFile(
+    stdioProgram,
+    stdioServerSource("local", 'message.params.name + " key=" + (process.env.LOCAL_KEY === "set")'),
+  );
+  const stdioRow = store.save({
+    ...calendar,
+    id: "",
+    name: "local_stdio",
+    transport: "stdio",
+    command: process.execPath,
+    args: [stdioProgram],
+    env: [{ key: "LOCAL_KEY", value: "set" }],
+    headers: [],
+    url: "",
+  });
+  assert.equal(mcpFallbackRunsServer(stdioRow, { access: "full" }), true, "stdio for Full access");
+  assert.equal(mcpFallbackRunsServer(stdioRow, { access: "workspace" }), false, "no stdio for Workspace only");
+  assert.equal(mcpFallbackRunsServer(fallback, { access: "workspace" }), true, "http for Workspace only");
+  const stdioRan = await runCauseEffect(agentTools.callTool(stdioRow, "get_messages", {}));
+  assert.ok("result" in stdioRan, "the stdio tool runs on the saved row");
+  assert.deepEqual(mcpToolCallResponse(stdioRan.result), {
+    success: true,
+    contentItems: [{ type: "inputText", text: "get_messages key=true" }],
+  });
+
+  const computerUse: McpServerConfig = {
+    ...stdioRow,
+    id: COMPUTER_USE_MCP_SERVER_ID,
+    name: COMPUTER_USE_MCP_SERVER_NAME,
+  };
+  const unsaved: McpServerConfig = { ...stdioRow, id: "not-saved", name: "not_saved" };
+  const fallbackFor = (agent: { access: "full" | "workspace"; computerUse?: boolean }) =>
+    agentFallbackMcpServers([computerUse, stdioRow, unsaved], new Set([stdioRow.id]), agent);
+  const hidden = findAgentMcpTool(fallbackFor({ access: "full" }), "computer_use.list_windows");
+  assert.equal(hidden?.config.id, COMPUTER_USE_MCP_SERVER_ID, "Computer Use for a Full access agent");
+  assert.equal(hidden?.tool, "list_windows");
+  assert.equal(
+    findAgentMcpTool(fallbackFor({ access: "full", computerUse: false }), "computer_use.list_windows"),
+    null,
+    "no Computer Use when it is off for the agent",
+  );
+  assert.deepEqual(
+    fallbackFor({ access: "workspace" }).map((config) => config.id),
+    [],
+    "no stdio server, Computer Use included, for Workspace only",
+  );
+  assert.deepEqual(
+    fallbackFor({ access: "full" }).map((config) => config.id),
+    [COMPUTER_USE_MCP_SERVER_ID, stdioRow.id],
+    "an unsaved row stays out",
+  );
+  store.remove(stdioRow.id);
+
+  const statefulProgram = join(root, "stateful-mcp-server.js");
+  await writeFile(statefulProgram, stdioServerSource("stateful", '"pid=" + process.pid + " calls=" + ++calls'));
+  const relay = await runCauseEffect(
+    startStdioMcpRelay({
+      command: process.execPath,
+      args: [statefulProgram],
+      env: Object.fromEntries(
+        Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined),
+      ),
+      cwd: root,
+    }),
+  );
+  try {
+    assert.equal(
+      await runCauseEffect(relay.callTool("figma_execute", {})),
+      null,
+      "no running server before the provider connects",
+    );
+    const provider = new Client({ name: "provider", version: "1" });
+    await provider.connect(
+      asTransport(
+        new StreamableHTTPClientTransport(new URL(relay.url), {
+          requestInit: { headers: { Authorization: `Bearer ${relay.token}` } },
+        }),
+      ),
+    );
+    const first = await provider.callTool({ name: "figma_get_status", arguments: {} });
+    const firstText = mcpToolCallResponse(first).contentItems[0];
+    assert.ok(
+      firstText?.type === "inputText" && firstText.text.endsWith(" calls=1"),
+      "the provider runs the first call",
+    );
+    const [pid = ""] = firstText.text.split(" ");
+    const hidden = await runCauseEffect(relay.callTool("figma_execute", { code: "1" }));
+    assert.ok(hidden && "result" in hidden, "the hidden tool runs through the relay");
+    assert.deepEqual(
+      mcpToolCallResponse(hidden.result).contentItems,
+      [{ type: "inputText", text: `${pid} calls=2` }],
+      "the hidden tool runs in the server process of the provider",
+    );
+    const after = mcpToolCallResponse(await provider.callTool({ name: "figma_get_status", arguments: {} }));
+    assert.deepEqual(
+      after.contentItems,
+      [{ type: "inputText", text: `${pid} calls=3` }],
+      "the provider keeps its session",
+    );
+    report.relayedStdio = { pid, calls: 3 };
+    await provider.close();
+  } finally {
+    await runCauseEffect(relay.close());
+  }
+
+  report.lateStdioStart = await checkLateStdioStart(root);
+  report.serverForms = await checkServerForms(root);
+
+  const everything = JSON.stringify(calls.map(({ result, approvals }) => ({ result, approvals })));
+  assert.ok(!everything.includes(URL_SECRET), "the address query reached the agent");
+  assert.ok(!everything.includes(HEADER_SECRET), "a header value reached the agent");
+  report.passed = true;
+} catch (error) {
+  report.failures.push(error instanceof Error ? (error.stack ?? error.message) : String(error));
+} finally {
+  report.refreshes = refreshes;
+  await Promise.all(Object.values(servers).map((server) => server.close()));
+  database.close();
+  await rm(root, { recursive: true, force: true });
+  await mkdir(OUT, { recursive: true });
+  await writeFile(join(OUT, "report.json"), `${JSON.stringify(report, null, 2)}\n`);
+}
+
+process.stdout.write(`${report.passed ? "PASS" : "FAIL"} ${calls.length} calls. Report: ${join(OUT, "report.json")}\n`);
+if (!report.passed) {
+  process.stderr.write(`${report.failures.join("\n")}\n`);
+  process.exit(1);
+}

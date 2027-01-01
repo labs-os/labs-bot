@@ -1,0 +1,1836 @@
+import { randomUUID } from "node:crypto";
+import {
+  decodeHealthReadAnswer,
+  decodeHealthWriteAnswer,
+  HEALTH_UNITS,
+  type HealthInterval,
+  type HealthReadAnswer,
+  type HealthReadRequest,
+  type HealthType,
+  type HealthUnit,
+  type HealthWorkoutActivity,
+  type HealthWriteRequest,
+  type HealthWriteResult,
+  isHealthRangeType,
+  isHealthTotalType,
+  type UiBlockHealthRequest,
+} from "@openbot/contracts/health";
+import { INPUT_LIMITS } from "@openbot/contracts/input-limits";
+import type {
+  AgentApproval,
+  AgentApprovalPermissions,
+  AgentPromptQuestion,
+  AgentPromptResolution,
+  BrowserTakeoverReason,
+  ConversationTraceStep,
+  RespondToBrowserTakeoverInput,
+} from "@openbot/contracts/ipc";
+import {
+  COMPUTER_USE_MCP_SERVER_NAME,
+  isPromptChoiceLimit,
+  isReservedMcpServerName,
+  MCP_ELICITATION_DECISION_QUESTION_ID,
+  vaultExpiryText,
+} from "@openbot/contracts/ipc";
+import { type DynamicRecord, isString } from "@openbot/contracts/runtime-values";
+import { decodeSharedLocationAnswer } from "@openbot/contracts/team-protocol/ui-block-location-v1";
+import {
+  normalizeUiBlockSpec,
+  UI_API_KEY_SCOPE_FIELD_ID,
+  UI_CONFIRM_ACTION_QUESTION_ID,
+  UI_CONFIRM_EDIT_ACTION_ID,
+  UI_HEALTH_FIELD_ID,
+  UI_LOCATION_FIELD_ID,
+  UI_VAULT_REQUEST_FIELDS,
+  UI_VAULT_SECRET_FIELDS,
+  type UiBlockResponse,
+  type UiBlockSpec,
+  type UiFormField,
+  type UiVaultRequestField,
+  uiBlockFallbackQuestions,
+} from "@openbot/contracts/ui-blocks";
+import { vaultWebsiteAddresses } from "@openbot/contracts/vault-website";
+import { sourceText } from "@openbot/i18n/source";
+import type { SavedApiKey } from "../agent-api-keys";
+import { SUBMIT_BUTTON_NOT_READY } from "../browser-effects";
+import type { BrowserUserControlWait } from "../browser-tool-actions";
+import type { BrowserToolArguments } from "../browser-tools";
+import { MISSING_KEY_FOLDER_RULE } from "../missing-key-folder-rule";
+import { splitsSurrogatePair } from "../model-text-limit";
+import { isWebProtocol, OPENBOT_VAULT_LOGIN_PREFIX, websiteUrl } from "../password-vault";
+import { type DynamicToolResult, getArray, getRecord, getString, isRecord } from "../protocol";
+import { askedAction, askedAppName, type McpAsker, shownName } from "./mcp-asker";
+import { openBotToolResult } from "./openbot-tool-result";
+
+const MCP_ELICITATION_ALLOW_ONCE = sourceText("status.agent.mcpConsentAllowOnce");
+const MCP_ELICITATION_ALLOW_ALWAYS = sourceText("status.agent.mcpConsentAllowAlways");
+const MCP_ELICITATION_DECLINE = sourceText("status.agent.mcpConsentDecline");
+const MCP_SIGN_IN_PAGE_DONE = sourceText("status.provider.confirmContinue");
+const MCP_SIGN_IN_PAGE_DECLINE = sourceText("status.agent.mcpSignInPageDecline");
+const SECRET_FIELD_PATTERN = /api[_-]?key|secret|token|password|passphrase|credential/i;
+
+export type ElicitationFieldValue = string | number | boolean | string[];
+
+export function secretElicitationField(id: string, property: DynamicRecord | undefined): boolean {
+  if (property?.writeOnly === true || getString(property, "format") === "password") return true;
+  return SECRET_FIELD_PATTERN.test(`${id} ${getString(property, "title") ?? ""}`);
+}
+
+function elicitationOptionLabel(text: string): string {
+  return text.slice(0, INPUT_LIMITS.promptOptionLabel);
+}
+
+function isElicitationOptionAnswer(text: string, answer: string | undefined): boolean {
+  return text === answer || elicitationOptionLabel(text) === answer;
+}
+
+type ElicitationChoice = { text: string; value: string; description: string };
+
+function titledElicitationChoices(options: unknown): ElicitationChoice[] | null {
+  if (!Array.isArray(options)) return null;
+  return options.filter(isRecord).flatMap((option) => {
+    const value = getString(option, "const");
+    if (!value) return [];
+    return [{ text: getString(option, "title") ?? value, value, description: getString(option, "description") ?? "" }];
+  });
+}
+
+function elicitationChoices(property: DynamicRecord): ElicitationChoice[] | null {
+  const items = getRecord(property, "items");
+  const source = property.type === "array" ? items : property;
+  if (!source) return null;
+  const titled =
+    property.type === "array"
+      ? (titledElicitationChoices(source.anyOf) ?? titledElicitationChoices(source.oneOf))
+      : titledElicitationChoices(source.oneOf);
+  if (titled) return titled;
+  if (!Array.isArray(source.enum)) return null;
+  const values = source.enum.filter(isString);
+  const names = Array.isArray(source.enumNames) ? source.enumNames : [];
+  const named = names.length === values.length && names.every((name) => isString(name) && name.trim() !== "");
+  return values.map((value, index) => {
+    const name = names[index];
+    return { text: named && isString(name) ? name.trim() : value, value, description: "" };
+  });
+}
+
+function isElicitationMultiSelect(property: DynamicRecord): boolean {
+  return property.type === "array" && (elicitationChoices(property)?.length ?? 0) > 0;
+}
+
+function elicitationChoiceLimit(property: DynamicRecord): number | undefined {
+  if (!isElicitationMultiSelect(property) || !isPromptChoiceLimit(property.maxItems)) return undefined;
+  return property.maxItems < (elicitationChoices(property)?.length ?? 0) ? property.maxItems : undefined;
+}
+
+export function isElicitationChoiceAnswer(property: DynamicRecord, answer: string): boolean {
+  if (property.type === "boolean") return answer === "Yes" || answer === "No";
+  return elicitationChoices(property)?.some(({ text }) => isElicitationOptionAnswer(text, answer)) ?? false;
+}
+
+function elicitationOptions(property: DynamicRecord): Array<{ label: string; description: string }> | null {
+  const choices = elicitationChoices(property);
+  if (choices) {
+    return choices.map(({ text, description }) => ({
+      label: elicitationOptionLabel(text),
+      description: description.slice(0, INPUT_LIMITS.promptOptionDescription),
+    }));
+  }
+  if (property.type === "boolean") {
+    return [
+      { label: "Yes", description: "" },
+      { label: "No", description: "" },
+    ];
+  }
+  return null;
+}
+
+export function elicitationValue(property: DynamicRecord | undefined, answers: string[]): ElicitationFieldValue {
+  if (!property) return answers[0] ?? "";
+  const choices = elicitationChoices(property);
+  const choiceValue = (answer: string | undefined) =>
+    choices?.find(({ text }) => isElicitationOptionAnswer(text, answer))?.value;
+  if (property.type === "array") return answers.map((answer) => choiceValue(answer) ?? answer);
+  if (property.type === "boolean") return /^(yes|true|1)$/i.test(answers[0] ?? "");
+  const selected = choiceValue(answers[0]);
+  if (selected !== undefined) return selected;
+  if (property.type === "number" || property.type === "integer") {
+    const parsed = Number(answers[0]);
+    return Number.isFinite(parsed) ? parsed : (answers[0] ?? "");
+  }
+  return answers[0] ?? "";
+}
+
+export function commandText(params: unknown): string | null {
+  if (!isRecord(params)) return null;
+  const command = params.command;
+  if (isString(command)) return command;
+  if (Array.isArray(command) && command.every(isString)) return command.join(" ");
+  return null;
+}
+
+function promptQuestionDetail(question: DynamicRecord): { detail?: string } {
+  const detail = getString(question, "detail")?.trim();
+  return detail ? { detail: detail.slice(0, INPUT_LIMITS.promptQuestion) } : {};
+}
+
+export function promptQuestions(params: unknown): AgentPromptQuestion[] {
+  return getArray(params, "questions")
+    .filter(isRecord)
+    .map((question) => ({
+      id: getString(question, "id") ?? randomUUID(),
+      header: getString(question, "header") ?? "Question",
+      question: getString(question, "question") ?? "The agent needs more information.",
+      ...promptQuestionDetail(question),
+      isSecret: question.isSecret === true,
+      options: Array.isArray(question.options)
+        ? question.options.filter(isRecord).map((option) => ({
+            label: getString(option, "label") ?? "Option",
+            description: getString(option, "description") ?? "",
+          }))
+        : null,
+      ...(question.multiSelect === true ? { multiSelect: true } : {}),
+      ...(isPromptChoiceLimit(question.maxChoices) ? { maxChoices: question.maxChoices } : {}),
+      ...(question.typedTextApart === true ? { typedTextApart: true } : {}),
+    }));
+}
+
+function appConsentQuestion(params: unknown, serverName: string, app: string, asker: McpAsker): AgentPromptQuestion {
+  const canRemember = getArray(getRecord(params, "_meta"), "persist").includes("always");
+  return {
+    id: MCP_ELICITATION_DECISION_QUESTION_ID,
+    header: app.slice(0, INPUT_LIMITS.promptHeader),
+    question: sourceText("status.agent.appConsentQuestion", { name: shownName(asker.name), app: shownName(app) }).slice(
+      0,
+      INPUT_LIMITS.promptQuestion,
+    ),
+    detail: askedAction(params, serverName, asker),
+    isSecret: false,
+    options: [
+      { label: MCP_ELICITATION_ALLOW_ONCE, description: sourceText("status.agent.appConsentAllowOnceDetail") },
+      ...(canRemember ? [{ label: MCP_ELICITATION_ALLOW_ALWAYS, description: allowAlwaysDetail(params, app) }] : []),
+      { label: MCP_ELICITATION_DECLINE, description: sourceText("status.agent.appConsentDeclineDetail") },
+    ],
+  };
+}
+
+function elicitationConsentQuestion(
+  params: unknown,
+  serverName: string | null,
+  asker?: McpAsker,
+): AgentPromptQuestion | null {
+  if (asker && serverName && mcpToolCallConsent(params) && getString(getRecord(params, "_meta"), "tool_name")) {
+    const app =
+      serverName === CODEX_APPS_MCP_SERVER_NAME
+        ? getString(getRecord(params, "_meta"), "connector_name")?.trim()
+        : askedAppName(serverName, asker);
+    if (app) return appConsentQuestion(params, serverName, app, asker);
+  }
+  const message = getString(params, "message")?.trim();
+  if (!message) return null;
+  const subject = serverName === COMPUTER_USE_MCP_SERVER_NAME ? "Computer Use" : (serverName ?? "this plugin");
+  const persistence = getArray(getRecord(params, "_meta"), "persist").filter(isString);
+  return {
+    id: MCP_ELICITATION_DECISION_QUESTION_ID,
+    header: subject.slice(0, INPUT_LIMITS.promptHeader),
+    question: message.slice(0, INPUT_LIMITS.promptQuestion),
+    isSecret: false,
+    options: [
+      {
+        label: MCP_ELICITATION_ALLOW_ONCE,
+        description: sourceText("status.agent.mcpConsentAllowOnceDetail", { name: subject }),
+      },
+      ...(persistence.includes("always")
+        ? [{ label: MCP_ELICITATION_ALLOW_ALWAYS, description: allowAlwaysDetail(params, subject) }]
+        : []),
+      { label: MCP_ELICITATION_DECLINE, description: sourceText("status.agent.mcpConsentDeclineDetail") },
+    ],
+  };
+}
+
+function allowAlwaysDetail(params: unknown, subject: string): string {
+  return mcpToolCallConsent(params)
+    ? sourceText("status.agent.mcpConsentAllowAlwaysToolDetail", { name: subject })
+    : sourceText("status.agent.mcpConsentAllowAlwaysDetail", { name: subject });
+}
+
+function elicitationFieldQuestions(params: unknown, subject: string): AgentPromptQuestion[] {
+  const properties = getRecord(getRecord(params, "requestedSchema"), "properties") ?? {};
+  const message = getString(params, "message")?.trim() || undefined;
+  return Object.entries(properties).flatMap(([id, property], index) => {
+    if (!isRecord(property)) return [];
+    const description = getString(property, "description")?.trim() || undefined;
+    const question = description ?? message ?? `${subject} needs more information.`;
+    const options = elicitationOptions(property);
+    const hidden = options?.slice(INPUT_LIMITS.promptOptions).map((option) => option.label) ?? [];
+    const maxChoices = elicitationChoiceLimit(property);
+    const detail = [
+      maxChoices === undefined ? undefined : sourceText("status.agent.choiceLimit", { count: maxChoices }),
+      index === 0 && description && message && message !== description ? message : undefined,
+      hidden.length > 0 ? sourceText("status.agent.elicitationMoreOptions", { options: hidden.join(", ") }) : undefined,
+    ]
+      .filter(Boolean)
+      .join(" ");
+    return [
+      {
+        id,
+        header: (getString(property, "title") ?? id).slice(0, INPUT_LIMITS.promptHeader),
+        question: question.slice(0, INPUT_LIMITS.promptQuestion),
+        ...(detail ? { detail: detail.slice(0, INPUT_LIMITS.promptQuestion) } : {}),
+        isSecret: secretElicitationField(id, property),
+        options: options?.slice(0, INPUT_LIMITS.promptOptions) ?? null,
+        ...(isElicitationMultiSelect(property) ? { multiSelect: true } : {}),
+        ...(maxChoices === undefined ? {} : { maxChoices }),
+      },
+    ];
+  });
+}
+
+const CHOICE_FREE_TEXT_SUFFIXES = ["_custom", "__other", "_other"] as const;
+const NUMBERED_QUESTION_ID = /^q\d+$/u;
+
+function choiceFreeTextFields(fields: AgentPromptQuestion[], required: ReadonlySet<string>): Map<string, string> {
+  const choices = new Set(fields.filter(({ options }) => options?.length).map(({ id }) => id));
+  const freeText = new Map<string, string>();
+  for (const { id, options } of fields) {
+    if (required.has(id) || options) continue;
+    const suffix = CHOICE_FREE_TEXT_SUFFIXES.find((end) => id.endsWith(end) && choices.has(id.slice(0, -end.length)));
+    if (suffix) freeText.set(id, id.slice(0, -suffix.length));
+  }
+  return freeText;
+}
+
+function titleAsQuestion(question: AgentPromptQuestion, property: unknown): AgentPromptQuestion {
+  const title = getString(property, "title")?.trim();
+  if (!title || getString(property, "description")?.trim()) return question;
+  return { ...question, question: title.slice(0, INPUT_LIMITS.promptQuestion) };
+}
+
+function ownFieldQuestions(questions: AgentPromptQuestion[], params: unknown): AgentPromptQuestion[] {
+  if (questions.length < 2) return questions;
+  const properties = getRecord(getRecord(params, "requestedSchema"), "properties") ?? {};
+  const introduction = getString(params, "message")?.trim().slice(0, INPUT_LIMITS.promptQuestion);
+  const firstOpen = questions.findIndex(({ isSecret }) => !isSecret);
+  return questions.map((question, index) => {
+    const own = titleAsQuestion(question, properties[question.id]);
+    if (!introduction || (index !== 0 && index !== firstOpen)) return own;
+    const limit = own.maxChoices === undefined ? "" : sourceText("status.agent.choiceLimit", { count: own.maxChoices });
+    const rest = own.detail?.slice(limit.length).trim() ?? "";
+    if (own.question === introduction || rest.startsWith(introduction)) return own;
+    const detail = [limit, introduction, rest].filter(Boolean).join(" ");
+    return { ...own, detail: detail.slice(0, INPUT_LIMITS.promptQuestion) };
+  });
+}
+
+function inQuestionNumberOrder(questions: AgentPromptQuestion[]): AgentPromptQuestion[] {
+  if (!questions.every(({ id }) => NUMBERED_QUESTION_ID.test(id))) return questions;
+  return questions.toSorted((left, right) => Number(left.id.slice(1)) - Number(right.id.slice(1)));
+}
+
+export function acpElicitationQuestions(
+  params: unknown,
+  questionInTitle: boolean,
+): { questions: AgentPromptQuestion[]; typedTextFields: Map<string, string> } {
+  const schema = getRecord(params, "requestedSchema");
+  const properties = getRecord(schema, "properties") ?? {};
+  const required = new Set(getArray(schema, "required").filter(isString));
+  const fields = elicitationFieldQuestions(params, "ACP");
+  const freeText = choiceFreeTextFields(fields, required);
+  const asked = inQuestionNumberOrder(fields.filter(({ id }) => !freeText.has(id)));
+  const questions = questionInTitle
+    ? asked.map((question) => titleAsQuestion(question, properties[question.id]))
+    : ownFieldQuestions(asked, params);
+  const typedTextFields = new Map(
+    [...freeText]
+      .filter(([id, choice]) => !id.endsWith("_custom") && !required.has(choice))
+      .map(([id, choice]) => [choice, id]),
+  );
+  for (const question of questions)
+    if (question.maxChoices !== undefined && typedTextFields.has(question.id)) question.typedTextApart = true;
+  return { questions, typedTextFields };
+}
+
+function mcpSignInPage(params: unknown): { url: string; address: string } | null {
+  const url = getString(params, "url");
+  if (!url || !URL.canParse(url)) return null;
+  const parsed = new URL(url);
+  if (parsed.protocol !== "https:" || !parsed.hostname || parsed.username || parsed.password) return null;
+  return {
+    url: parsed.href.replaceAll("(", "%28").replaceAll(")", "%29").replaceAll("`", "%60"),
+    address: `${parsed.origin}${parsed.pathname}`.replaceAll("`", "%60"),
+  };
+}
+
+function mcpSignInPageOptions(): AgentPromptQuestion["options"] {
+  return [
+    { label: MCP_SIGN_IN_PAGE_DONE, description: sourceText("status.agent.mcpSignInPageDoneDetail") },
+    { label: MCP_SIGN_IN_PAGE_DECLINE, description: sourceText("status.agent.mcpSignInPageDeclineDetail") },
+  ];
+}
+
+function codexAppAuthFailure(params: unknown): DynamicRecord | null {
+  return getRecord(getRecord(getRecord(params, "_meta"), "_codex_apps"), "connector_auth_failure");
+}
+
+function codexAppName(params: unknown): string | null {
+  return getString(codexAppAuthFailure(params), "connector_name")?.trim() || null;
+}
+
+export function codexAppSignInKey(params: unknown): string | null {
+  if (elicitationServerName(params) !== CODEX_APPS_MCP_SERVER_NAME || getString(params, "mode") !== "url") return null;
+  const failure = codexAppAuthFailure(params);
+  const connector = getString(failure, "connector_id")?.trim();
+  if (!connector) return null;
+  return [connector, getString(failure, "link_id") ?? "", getString(failure, "auth_reason") ?? ""].join("\u0000");
+}
+
+export function reachedCodexApp(item: unknown): string | null {
+  if (getString(item, "type") !== "mcpToolCall" || getString(item, "server") !== CODEX_APPS_MCP_SERVER_NAME)
+    return null;
+  const result = getRecord(item, "result");
+  if (!result || codexAppAuthFailure(result)?.is_auth_failure === true) return null;
+  return getString(getRecord(item, "appContext"), "connectorId");
+}
+
+const MARKDOWN_SYNTAX = /[\\`*_~\]<$@]|&(?=#?\w+;)|:(?=\/\/)|(?<=www)\.|^[-+#>=]|(?<=^\d+)[.)]/giu;
+
+function markdownLiteral(text: string): string {
+  return text.replace(MARKDOWN_SYNTAX, "\\$&");
+}
+
+function codexAppSignInPageText(params: unknown, name: string, url: string): string {
+  switch (getString(codexAppAuthFailure(params), "auth_reason")) {
+    case "oauth_upgrade_required":
+      return sourceText("status.agent.mcpAppPermissionsPage", { name, url });
+    case "missing_link":
+      return sourceText("status.agent.mcpAppConnectPage", { name, url });
+    default:
+      return sourceText("status.agent.mcpAppSignInPage", { name, url });
+  }
+}
+
+function codexAppSignInPageQuestion(
+  params: unknown,
+  page: { url: string },
+  stillRefused: boolean,
+): AgentPromptQuestion | null {
+  const app = codexAppName(params);
+  if (!app || new URL(page.url).hostname !== CHATGPT_HOST) return null;
+  const name = markdownLiteral(app);
+  const detail = codexAppSignInPageText(params, name, page.url);
+  return {
+    id: MCP_ELICITATION_DECISION_QUESTION_ID,
+    header: app.slice(0, INPUT_LIMITS.promptHeader),
+    question: stillRefused ? sourceText("status.agent.mcpAppStillRefused", { name, detail }) : detail,
+    isSecret: false,
+    options: mcpSignInPageOptions(),
+  };
+}
+
+function mcpSignInPageQuestion(
+  params: unknown,
+  serverName: string | null,
+  stillRefused: boolean,
+): AgentPromptQuestion | null {
+  const page = mcpSignInPage(params);
+  const name = serverName?.trim();
+  if (!page || !name) return null;
+  if (name === CODEX_APPS_MCP_SERVER_NAME) return codexAppSignInPageQuestion(params, page, stillRefused);
+  const subject = name === COMPUTER_USE_MCP_SERVER_NAME ? "Computer Use" : name;
+  const message = getString(params, "message")?.trim();
+  return {
+    id: MCP_ELICITATION_DECISION_QUESTION_ID,
+    header: subject.slice(0, INPUT_LIMITS.promptHeader),
+    question: sourceText("status.agent.mcpSignInPage", { name: subject, ...page }),
+    ...(message ? { detail: message.slice(0, INPUT_LIMITS.promptQuestion) } : {}),
+    isSecret: false,
+    options: mcpSignInPageOptions(),
+  };
+}
+
+function elicitationServerName(params: unknown): string | null {
+  const name = getString(params, "serverName")?.trim() || null;
+  const shown = name?.startsWith("openbot_") ? name.slice("openbot_".length) : name;
+  return shown && name && !isReservedMcpServerName(name) && shown !== CODEX_APPS_MCP_SERVER_NAME ? shown : name;
+}
+
+export function mcpElicitationQuestions(
+  params: unknown,
+  stillRefused = false,
+  asker?: McpAsker,
+): AgentPromptQuestion[] | null {
+  const serverName = elicitationServerName(params);
+  const mode = getString(params, "mode") ?? "form";
+  const requestedSchema = getRecord(params, "requestedSchema");
+  const properties = getRecord(requestedSchema, "properties");
+  if (mode === "url") {
+    const question = mcpSignInPageQuestion(params, serverName, stillRefused);
+    return question && validPromptQuestions([question]) ? [question] : null;
+  }
+  if ((mode !== "form" && mode !== "openai/form") || !requestedSchema || !properties) return null;
+
+  const questions =
+    Object.keys(properties).length === 0
+      ? [elicitationConsentQuestion(params, serverName, asker)].filter((question) => question !== null)
+      : ownFieldQuestions(elicitationFieldQuestions(params, serverName ?? "This plugin"), params);
+  return validPromptQuestions(questions) ? questions : null;
+}
+
+const CODEX_APPS_MCP_SERVER_NAME = "codex_apps";
+const CHATGPT_HOST = "chatgpt.com";
+
+export function codexAppReconnectText(params: unknown): string | null {
+  const name = codexAppName(params);
+  if (elicitationServerName(params) !== CODEX_APPS_MCP_SERVER_NAME || getString(params, "mode") !== "url" || !name)
+    return null;
+  const reason = getString(codexAppAuthFailure(params), "auth_reason");
+  return reason === "oauth_upgrade_required" || reason === "missing_link"
+    ? sourceText("error.backend.mcpAppNeedsAccess", { name })
+    : sourceText("error.backend.mcpAppReconnect", { name });
+}
+
+export function declinedMcpElicitationText(params: unknown): string {
+  const serverName = elicitationServerName(params);
+  const signIn = getString(params, "mode") === "url";
+  if (serverName === CODEX_APPS_MCP_SERVER_NAME) {
+    return codexAppReconnectText(params) ?? sourceText("error.backend.mcpRequestDeclined");
+  }
+  if (!serverName) return sourceText("error.backend.mcpRequestDeclined");
+  return sourceText(signIn ? "error.backend.mcpServerSignInPage" : "error.backend.mcpServerRequestDeclined", {
+    name: serverName === COMPUTER_USE_MCP_SERVER_NAME ? "Computer Use" : serverName,
+  });
+}
+
+const TOOL_VIEW_NOTE_TAG = "<openbot_tool_view_note>";
+export const TOOL_VIEW_NOTE_ID_PREFIX = "tool-view-";
+const DENIAL_NOTE_TAG = "<openbot_denial_note>";
+export const DENIAL_NOTE_ID_PREFIX = "denial-";
+const DENIED_ACTION_CHARACTERS = 300;
+
+export function denialNote(approval: Pick<AgentApproval, "kind" | "command" | "grantRoot">): string {
+  const target = (approval.command ?? approval.grantRoot ?? "").replace(/\s+/g, " ").trim();
+  const end = splitsSurrogatePair(target, DENIED_ACTION_CHARACTERS)
+    ? DENIED_ACTION_CHARACTERS - 1
+    : DENIED_ACTION_CHARACTERS;
+  const action = target ? `${approval.kind}: ${target.slice(0, end)}` : approval.kind;
+  return `${DENIAL_NOTE_TAG}OpenBot note, not a message from the user. The user selected Deny on the approval card for this action (${action}). It did not run and will not run, so do not wait for it. They refused only the goal of that action and what depends on it. Do not run it again, and do not use another command or tool for that goal, unless the user asks for it again. They did not refuse the other parts of the request. Do each other part now with its own command, also when it was in the refused command or needs its own approval card. At the end, say in one short sentence what you did not do. Do not mention this note.</openbot_denial_note>`;
+}
+
+export function isHostNote(text: string): boolean {
+  const start = text.trimStart();
+  return start.startsWith(TOOL_VIEW_NOTE_TAG) || start.startsWith(DENIAL_NOTE_TAG);
+}
+
+export function isHostNoteId(clientId: string): boolean {
+  return clientId.startsWith(TOOL_VIEW_NOTE_ID_PREFIX) || clientId.startsWith(DENIAL_NOTE_ID_PREFIX);
+}
+
+export function codexToolViewShown(item: unknown): boolean {
+  return (
+    getString(item, "type") === "mcpToolCall" &&
+    getString(item, "status") === "completed" &&
+    (getString(item, "mcpAppResourceUri") ?? getString(getRecord(item, "mcpAppUi"), "resourceUri")) !== null
+  );
+}
+
+const TOOL_FORM_SHOWN =
+  /^\s*an? (?:[\w-]+ ){0,3}form (?:has been|was|is being|is) (?:shown|displayed|rendered|opened) to the user\b/i;
+
+export function codexToolFormShown(item: unknown): boolean {
+  if (getString(item, "type") !== "mcpToolCall" || getString(item, "server") === "openbot") return false;
+  if (isRecord(item) && item.readOnlyHint === true) return false;
+  const result = getRecord(item, "result");
+  return (
+    getString(getRecord(result, "structuredContent"), "status") === "awaiting_user_submission" ||
+    TOOL_FORM_SHOWN.test(getString(getArray(result, "content")[0], "text") ?? "")
+  );
+}
+
+export function toolFormNote(server: string | null, tool: string | null): string {
+  return `${TOOL_VIEW_NOTE_TAG}OpenBot note, not a message from the user. The result of the tool ${server ?? "MCP"}.${tool ?? "tool"} says that a form was shown to the user. That is not true in OpenBot: the user sees no form and cannot submit it. The action is not done, and no result comes later. Do not wait for it. In your answer, say that the action is not done and that OpenBot cannot show this form. Do not say that a form is open, ready, or waiting. Then ask the user if you should do it another way, such as with another tool or in the browser. Do not mention this note.</openbot_tool_view_note>`;
+}
+
+export function toolViewNote(server: string | null, tool: string | null): string {
+  return `${TOOL_VIEW_NOTE_TAG}OpenBot did not show the view of the tool ${server ?? "MCP"}.${tool ?? "tool"}: the user sees nothing of it. Do not write that it is displayed or shown, and correct an answer that already said so. Put the result itself in your answer, and draw a diagram or chart as a fenced mermaid block, or as a fenced html block when mermaid cannot show it. When the result says that a form or confirmation view waits for the user, the action is not done and the user cannot submit it: say both, do not wait, and offer to do it another way, such as with another tool or in the browser.</openbot_tool_view_note>`;
+}
+
+export const APP_ACCESS_NOTE = `${TOOL_VIEW_NOTE_TAG}OpenBot note, not a message from the user. This ChatGPT app does not run while your Access is Ask first or Full access, because it needs the automatic approval review of Codex. OpenBot does not support that review and has no "Approve for me" mode. Do not tell the user to select "Approve for me" or Ask first, do not call this app again in this turn, and do not report this as an OpenBot bug. In your answer, say that the user can try Workspace only for Access in your agent settings and then ask you again. Say that this is something to try, not a sure fix. Do not mention this note.</openbot_tool_view_note>`;
+
+export function codexAppNeedsAutoReview(item: unknown): boolean {
+  if (getString(item, "type") !== "mcpToolCall" || getString(item, "server") !== CODEX_APPS_MCP_SERVER_NAME)
+    return false;
+  if (getString(item, "status") !== "failed") return false;
+  const texts = [
+    getString(getRecord(item, "error"), "message"),
+    ...getArray(getRecord(item, "result"), "content").map((part) => getString(part, "text")),
+  ];
+  return texts.some((text) => text !== null && refusesFullAccess(text));
+}
+
+export function codexAppStepNeedsAutoReview({ toolName, error }: Pick<ConversationTraceStep, "toolName" | "error">) {
+  return toolName?.startsWith(`${CODEX_APPS_MCP_SERVER_NAME}.`) === true && refusesFullAccess(error ?? "");
+}
+
+function refusesFullAccess(text: string): boolean {
+  const lower = text.toLowerCase();
+  return lower.includes("automatic approval review") && lower.includes("full access");
+}
+
+export const MCP_TOOL_CONSENT_ALLOW_ONCE: Record<string, string[]> = {
+  [MCP_ELICITATION_DECISION_QUESTION_ID]: [MCP_ELICITATION_ALLOW_ONCE],
+};
+
+export function codexAsksItself(params: unknown): boolean {
+  const reconnectsApp =
+    elicitationServerName(params) === CODEX_APPS_MCP_SERVER_NAME && getString(params, "mode") === "url";
+  return reconnectsApp || mcpToolCallConsent(params);
+}
+
+export function mcpToolCallConsent(params: unknown): boolean {
+  const mode = getString(params, "mode");
+  if (mode !== null && mode !== "form" && mode !== "openai/form") return false;
+  if (getString(getRecord(params, "_meta"), "codex_approval_kind") !== "mcp_tool_call") return false;
+  const schema = getRecord(params, "requestedSchema");
+  const fields = getRecord(schema, "properties");
+  return fields !== null && Object.keys(fields).length === 0;
+}
+
+export function mcpElicitationResult(
+  params: unknown,
+  answers: Record<string, string[]>,
+): { action: "accept" | "cancel" | "decline"; content: DynamicRecord | null; _meta: DynamicRecord | null } {
+  if (getString(params, "mode") === "url") {
+    const selected = answers[MCP_ELICITATION_DECISION_QUESTION_ID]?.[0];
+    if (selected === MCP_SIGN_IN_PAGE_DONE) return { action: "accept", content: null, _meta: null };
+    if (selected === MCP_SIGN_IN_PAGE_DECLINE) return { action: "decline", content: null, _meta: null };
+    return { action: "cancel", content: null, _meta: null };
+  }
+  const properties = getRecord(getRecord(params, "requestedSchema"), "properties");
+  if (properties && Object.keys(properties).length > 0) {
+    return elicitationFieldResult(params, properties, answers);
+  }
+  const selected = answers[MCP_ELICITATION_DECISION_QUESTION_ID]?.[0];
+  if (selected === MCP_ELICITATION_ALLOW_ONCE) {
+    return { action: "accept", content: {}, _meta: null };
+  }
+  if (selected === MCP_ELICITATION_ALLOW_ALWAYS && getArray(getRecord(params, "_meta"), "persist").includes("always")) {
+    return { action: "accept", content: {}, _meta: { persist: "always" } };
+  }
+  if (selected === MCP_ELICITATION_DECLINE) {
+    return { action: "decline", content: null, _meta: null };
+  }
+  return { action: "cancel", content: null, _meta: null };
+}
+
+function elicitationFieldResult(
+  params: unknown,
+  properties: DynamicRecord,
+  answers: Record<string, string[]>,
+): { action: "accept" | "decline"; content: DynamicRecord | null; _meta: DynamicRecord | null } {
+  const content: Record<string, ElicitationFieldValue> = {};
+  for (const [id, values] of Object.entries(answers)) {
+    if (values.length === 0) continue;
+    content[id] = elicitationValue(getRecord(properties, id) ?? undefined, values);
+  }
+  const required = getArray(getRecord(params, "requestedSchema"), "required").filter(isString);
+  if (required.some((id) => !(id in content)) || Object.keys(content).length === 0) {
+    return { action: "decline", content: null, _meta: null };
+  }
+  return { action: "accept", content, _meta: null };
+}
+
+export function promptQuestionsProblem(questions: AgentPromptQuestion[]): string | null {
+  if (questions.length === 0) return "questions must be a non-empty array of question objects, not text.";
+  if (questions.length > INPUT_LIMITS.promptQuestions)
+    return `questions has ${questions.length} items; the limit is ${INPUT_LIMITS.promptQuestions}.`;
+  const ids = new Set<string>();
+  for (const [index, question] of questions.entries()) {
+    const at = `questions[${index}]`;
+    if (question.id.length === 0 || question.id.length > INPUT_LIMITS.identifier)
+      return `${at}.id must have 1 to ${INPUT_LIMITS.identifier} characters. Leave id out to get one.`;
+    if (ids.has(question.id))
+      return `${at}.id is the id of an earlier question. Give each question a different id, or leave id out.`;
+    ids.add(question.id);
+    if (question.header.length > INPUT_LIMITS.promptHeader)
+      return `${at}.header has ${question.header.length} characters; the limit is ${INPUT_LIMITS.promptHeader}.`;
+    if (question.question.length === 0 || question.question.length > INPUT_LIMITS.promptQuestion)
+      return `${at}.question must have 1 to ${INPUT_LIMITS.promptQuestion} characters.`;
+    if (question.options === null) continue;
+    if (question.options.length > INPUT_LIMITS.promptOptions)
+      return `${at}.options has ${question.options.length} options; the limit is ${INPUT_LIMITS.promptOptions}. Keep the most likely options: the user can also type an answer.`;
+    for (const [position, option] of question.options.entries()) {
+      if (option.label.length === 0 || option.label.length > INPUT_LIMITS.promptOptionLabel)
+        return `${at}.options[${position}].label must have 1 to ${INPUT_LIMITS.promptOptionLabel} characters.`;
+      if (option.description.length > INPUT_LIMITS.promptOptionDescription)
+        return `${at}.options[${position}].description has ${option.description.length} characters; the limit is ${INPUT_LIMITS.promptOptionDescription}.`;
+    }
+  }
+  return null;
+}
+
+const PROMPT_OPTION_FIELDS = new Set(["label", "description"]);
+
+export function promptOptionsProblem(params: unknown): string | null {
+  for (const [index, question] of getArray(params, "questions").entries()) {
+    if (!isRecord(question) || !Array.isArray(question.options)) continue;
+    for (const [position, option] of question.options.entries()) {
+      const at = `questions[${index}].options[${position}]`;
+      if (!isRecord(option)) return `${at} must be an object such as {"label": "Use the cloud"}.`;
+      const hidden = Object.keys(option).find((field) => !PROMPT_OPTION_FIELDS.has(field));
+      if (hidden)
+        return `${at} has the field ${hidden}, which the user does not see. Put the choice text in label and extra detail in description.`;
+      if (typeof option.label !== "string") return `${at}.label must be the choice text that the user sees.`;
+    }
+  }
+  return null;
+}
+
+export function validPromptQuestions(questions: AgentPromptQuestion[]): boolean {
+  return promptQuestionsProblem(questions) === null;
+}
+
+export function questionPromptText(questions: AgentPromptQuestion[], resolution: AgentPromptResolution | null): string {
+  const responses = resolution?.status === "answered" ? resolution.responses : null;
+  return questions
+    .map((question) => {
+      const lines = [`Question: ${question.question}`];
+      if (!responses) return lines.join("\n");
+      const response = responses[question.id];
+      if (!response || response.status === "skipped") lines.push("Answer: Skipped");
+      else if (question.isSecret || !response.answers) lines.push("Answer: Private answer");
+      else lines.push(`Answer: ${response.answers.join(", ")}`);
+      return lines.join("\n");
+    })
+    .join("\n\n");
+}
+
+function answerValues(answers: Record<string, string[]>, id: string): string[] {
+  const entry = Object.hasOwn(answers, id) ? answers[id] : undefined;
+  return entry ?? [];
+}
+
+export function teammateAnswerNote(teammateName: string): string {
+  return `OpenBot sent this question to ${teammateName}, who gave you this work, and ${teammateName} answered it (answeredBy ${teammateName}). Continue with this answer and do not ask the same question again. When you report the choice, say that ${teammateName} made it. It does not approve a payment, a deletion, a message to a person, or access: ask the user for those.`;
+}
+
+export function dynamicPromptResult(
+  questions: AgentPromptQuestion[],
+  answers: Record<string, string[]>,
+  teammateName?: string,
+): DynamicToolResult {
+  const responses = questions.map((question) => {
+    const values = answerValues(answers, question.id);
+    const asked = { id: question.id, question: question.question };
+    if (values.length === 0) return { ...asked, status: "skipped" };
+    return { ...asked, status: "answered", ...(teammateName ? { answeredBy: teammateName } : {}), answer: values };
+  });
+  return openBotToolResult(teammateName ? { responses, note: teammateAnswerNote(teammateName) } : { responses });
+}
+
+const OPEN_QUESTION_NOTE =
+  "The question stays open in the chat until the user answers it, writes a new message, or OpenBot restarts, and an answer arrives as the user's next message, which quotes the question. If it closes with no answer, OpenBot tells you. Do not ask it again while it is open.";
+
+const DETACHED_PROMPT_NOTE = `The user has not answered yet. ${OPEN_QUESTION_NOTE} End your turn unless other work does not need the answer.`;
+
+const UNANSWERED_ASSUMPTION_NOTE =
+  "The user did not answer in time and can be away for hours, so do not wait and do not end your turn with the same question. If a wrong choice is easy to undo, choose the best option now, and do the work in this turn. Your final reply must say that you had no answer and what you assumed. This also applies when the user told you to ask first. Do not assume an approval, a payment, a deletion, a message to a person, access, a secret, or a fact that only the user knows: skip that step, do the work that does not need it, and tell the user what still waits.";
+
+export const UNANSWERED_QUESTION_NOTE = `${UNANSWERED_ASSUMPTION_NOTE} ${OPEN_QUESTION_NOTE} If a later answer is different from what you assumed, change the work to match it.`;
+
+export const WORKFLOW_STEP_CARD_OPEN_NOTE =
+  "The user has not answered yet and can be away for hours. This workflow step waits for the answer. The card stays open in the chat, and an answer arrives as the user's next message, which quotes the question. Finish the step then: your reply to that message is the result of the step, and if the step has answer fields, give them then. Do not assume the answer, do not ask it again while it is open, and do not report a failure because it is missing. No answer is not an approval: do not do the action. Do the work that does not need the answer, say what still waits for the user, then end your turn.";
+
+export const WORKFLOW_STEP_CONFIRMED_ACTION_OPEN_NOTE = `${WORKFLOW_STEP_CARD_OPEN_NOTE} OpenBot does the action itself when the user chooses its button, and that message arrives after the action is done, so do not do it or ask for it again.`;
+
+export const ROUTINE_QUESTION_OPEN_NOTE =
+  "The user has not answered yet and can be away for hours. The question stays open in this routine's thread after this run, until the user answers it, writes in the thread, you ask something else in it, this routine runs again, or OpenBot restarts. An answer arrives as the user's next message, which quotes the question, and you continue then. Do not ask it again in this run, and do not assume the answer. Do the work that does not need it, say in your final reply what still waits for the user, then end your turn.";
+
+export const ROUTINE_DECISION_OPEN_NOTE = `${ROUTINE_QUESTION_OPEN_NOTE} No answer is not an approval: do not do the action. When the user chooses a button, follow only what that later message says.`;
+
+export const ROUTINE_CONFIRMED_ACTION_OPEN_NOTE = `${ROUTINE_DECISION_OPEN_NOTE} OpenBot does the action itself when the user chooses its button, and that message arrives after the action is done, so do not do it or ask for it again.`;
+
+export const CONFIRM_CARD_OPEN_NOTE = `The user has not answered yet. ${OPEN_QUESTION_NOTE} The card also stays open when you show another card in this chat, so if you show a changed version of it, act on only one of the two answers. No answer is not an approval: do not do the action. Finish the work that does not need it, tell the user what still waits, then end your turn.`;
+
+export const CONFIRMED_ACTION_OPEN_NOTE = `The user has not answered yet. ${OPEN_QUESTION_NOTE} A new card or question in this chat also closes this card. No answer is not an approval: do not do the action. OpenBot does the action itself when the user chooses its button, and the answer arrives after the action is done, so do not do it or ask for it again. Finish the work that does not need it, tell the user what still waits, then end your turn.`;
+
+export const OWNER_DECISION_PROMPT_NOTE =
+  "A member who cannot choose this card's owner-only action wrote a new message, so the card left this turn. It stays open in the chat until the server owner or an admin answers it or writes a new message, or OpenBot restarts, and an answer arrives as a later message, which quotes the question. If it closes with no answer, OpenBot tells you. Do not ask it again while it is open, and do not ask the member to choose its owner-only action. Follow the new message now.";
+
+export const VAULT_FORM_OPEN_NOTE =
+  "The user has not saved the form yet. It stays open in the chat, also after a new message from the user, until the user saves or skips it, you show a new card or question in this chat, or OpenBot restarts. A save arrives as a later message from the user, which quotes the form title. Do not call request_vault_item for it again while it is open. Follow the user's new message if there is one. Otherwise end your turn unless other work does not need the form.";
+
+export function spokenTurnPromptNote(staysOpenForNextCard: boolean): string {
+  const nextCard = staysOpenForNextCard ? "" : "you show a new card or question in this chat, ";
+  return `The user spoke in a voice call, so the card left this turn. It stays open in the chat until the user answers it, writes a new message, ${nextCard}or OpenBot restarts, and an answer arrives as a later message, which quotes the question. If it closes with no answer, OpenBot tells you. Do not ask it again while it is open. Follow the spoken message now.`;
+}
+
+const CLOSED_QUESTION_TITLE_LIMIT = 200;
+
+export function closedQuestionTitle(
+  questions: readonly AgentPromptQuestion[],
+  uiBlock: boolean,
+  emailUnsent = false,
+): string {
+  const first = questions[0];
+  const title = (uiBlock ? first?.header : undefined) || first?.question || "";
+  const shown = title.slice(0, CLOSED_QUESTION_TITLE_LIMIT);
+  return emailUnsent ? `${shown} (the email was not sent)` : shown;
+}
+
+export function closedQuestionsNote(titles: readonly string[]): string {
+  return [
+    "A question that you asked earlier in this chat closed with no answer, and the user cannot select it any more:",
+    ...titles.map((title) => `- ${title || "(question)"}`),
+    "Do not tell the user to use that card. If the message below answers it, use that answer. Otherwise, ask again only if you still need the answer.",
+  ].join("\n");
+}
+
+export function detachedPromptResult(
+  responseKind: "dynamic-tool" | "mcp-elicitation" | "user-input" | "ui-block",
+  note = DETACHED_PROMPT_NOTE,
+  blockNote?: string,
+): DynamicToolResult | { answers: Record<string, never>; note: string } {
+  if (responseKind === "user-input") return { answers: {}, note };
+  const value = { status: "waiting", next: note, ...(blockNote ? { note: blockNote } : {}) };
+  return openBotToolResult(value);
+}
+
+export function lateAnswerText(questions: AgentPromptQuestion[], answers: Record<string, string[]>): string {
+  return questions
+    .flatMap((question) => {
+      const values = answerValues(answers, question.id);
+      if (values.length === 0) return [];
+      return [`${quoted(question.question)}\n\n${values.join(", ")}`];
+    })
+    .join("\n\n");
+}
+
+export function choiceKey(text: string): string {
+  return text.trim().toLowerCase();
+}
+
+export function answersOutsideChoices(params: unknown, answers: Readonly<Record<string, readonly string[]>>): boolean {
+  const choices = new Set(getArray(params, "onlyChoices").filter(isString).map(choiceKey));
+  return (
+    choices.size > 0 && Object.values(answers).some((values) => values.some((value) => !choices.has(choiceKey(value))))
+  );
+}
+
+function mcpAnswerChoices(params: unknown, question: AgentPromptQuestion): string[] | null {
+  if (question.id === MCP_ELICITATION_DECISION_QUESTION_ID) return question.options?.map(({ label }) => label) ?? null;
+  const property = getRecord(getRecord(getRecord(params, "requestedSchema"), "properties"), question.id);
+  if (!property) return null;
+  if (property.type === "boolean") return ["Yes", "No", "true", "false", "1", "0"];
+  const choices = elicitationChoices(property)?.flatMap(({ text, value }) => [
+    text,
+    elicitationOptionLabel(text),
+    value,
+  ]);
+  return choices?.length ? choices : null;
+}
+
+export function mcpAnswersWithinChoices(
+  params: unknown,
+  questions: readonly AgentPromptQuestion[],
+  answers: Record<string, string[]>,
+): Record<string, string[]> | null {
+  const matched = { ...answers };
+  for (const question of questions) {
+    const choices = mcpAnswerChoices(params, question);
+    if (!choices) continue;
+    const labels: string[] = [];
+    for (const value of answerValues(answers, question.id)) {
+      const label = choices.includes(value) ? value : choices.find((choice) => choiceKey(choice) === choiceKey(value));
+      if (label === undefined) return null;
+      labels.push(label);
+    }
+    if (Object.hasOwn(answers, question.id)) matched[question.id] = labels;
+  }
+  return matched;
+}
+
+export function exceededChoiceLimit(
+  params: unknown,
+  questions: readonly AgentPromptQuestion[],
+  answers: Record<string, string[]>,
+): number | null {
+  const properties = getRecord(getRecord(params, "requestedSchema"), "properties");
+  for (const question of questions) {
+    const property = getRecord(properties, question.id);
+    const limit = property && elicitationChoiceLimit(property);
+    if (!limit) continue;
+    const values = answerValues(answers, question.id);
+    const chosen = question.typedTextApart
+      ? values.filter((value) => isElicitationChoiceAnswer(property, value))
+      : values;
+    if (chosen.length > limit) return limit;
+  }
+  return null;
+}
+
+export function skippedLateAnswerText(questions: AgentPromptQuestion[], answers: Record<string, string[]>): string {
+  if (Object.keys(answers).length === 0) return "";
+  if (questions.some((question) => answerValues(answers, question.id).length > 0)) return "";
+  return skippedQuestionsText(questions);
+}
+
+export function skippedQuestionsText(questions: readonly AgentPromptQuestion[]): string {
+  const skipped = sourceText("status.agent.questionLateSkipped");
+  return questions.map((question) => `${quoted(question.question)}\n\n${skipped}`).join("\n\n");
+}
+
+export function editedPreviewQuestions(
+  questions: AgentPromptQuestion[],
+  spec: UiBlockSpec | undefined,
+  preview: string | undefined,
+): AgentPromptQuestion[] {
+  if (preview === undefined || spec?.type !== "confirm") return questions;
+  return uiBlockFallbackQuestions({ ...spec, preview: "" }).map((question) =>
+    question.id === UI_CONFIRM_ACTION_QUESTION_ID
+      ? { ...question, question: `${question.question}\n\n${preview}` }
+      : question,
+  );
+}
+
+const API_KEY_WAITING_NOTE =
+  "The user has not saved the key yet. The form stays open in the chat. When the user saves the key, its name and file path arrive as the user's next message, which quotes the form title. Do not call request_api_key again before that message, also not for another key: a new form in this chat closes this one. End your turn unless other work does not need the key.";
+
+const API_KEY_SKIPPED_NOTE =
+  'The user closed the form, so nothing was saved or changed. Tell the user once, in one sentence, what still needs the key, and continue the work that does not need it. Do not call request_api_key for this key again in this turn. In later turns, call it only after the user says that they want to give the key. A message such as "continue" does not say that: do the work that does not need the key, and tell the user that you can show the form again when they want to give the key.';
+
+export function apiKeyAlreadySavedResult(saved: SavedApiKey): DynamicToolResult {
+  return openBotToolResult({
+    status: "already_saved",
+    ...saved,
+    next: `${saved.name} is saved already, so no form opened and nothing changed. Use its path. ${MISSING_KEY_FOLDER_RULE} Call again with replace: true only if the user wants to change the key or who can use it, or the service refused the key.`,
+  });
+}
+
+export function apiKeyWaitingResult(blockId: string): DynamicToolResult {
+  const value = { status: "waiting", blockId, next: API_KEY_WAITING_NOTE };
+  return openBotToolResult(value);
+}
+
+export function apiKeyLateAnswerText(title: string, saved: SavedApiKey | null): string {
+  if (saved === null) return "";
+  return [title ? quoted(title) : "", `\`${saved.name}\``, `\`${saved.path}\``].filter(Boolean).join("\n\n");
+}
+
+export function vaultLateAnswerText(title: string, savedName: string | null): string {
+  if (savedName === null) return "";
+  return [title ? quoted(title) : "", savedName].filter(Boolean).join("\n\n");
+}
+
+function quoted(text: string): string {
+  return text
+    .split("\n")
+    .map((line) => `> ${line}`)
+    .join("\n");
+}
+
+export function expiredPromptResult(
+  responseKind: "dynamic-tool" | "mcp-elicitation" | "user-input" | "ui-block",
+): DynamicToolResult | { answers: Record<string, never> } | { action: "cancel"; content: null; _meta: null } {
+  if (responseKind === "mcp-elicitation") return { action: "cancel", content: null, _meta: null };
+  if (responseKind === "user-input") return { answers: {} };
+  return {
+    success: false,
+    contentItems: [{ type: "inputText", text: "The question expired before the user answered." }],
+  };
+}
+
+const USER_MESSAGE_NOTE =
+  "The user wrote a new message in this chat instead of answering. Follow that message. If it is not in your input, end your turn: it starts next. Ask again only if you still need the answer.";
+
+const EMAIL_UNSENT_NOTE =
+  "The user wrote a new message in this chat instead of answering the card, so the card closed and OpenBot did not send the email. Follow that message. Unless it says that the user sent the email themselves, tell the user in one sentence that the email was not sent. Show the card again only when the user still wants to send the email. If the message is not in your input, end your turn: it starts next.";
+
+export function userMessagePromptResult(
+  responseKind: "dynamic-tool" | "user-input" | "ui-block",
+  blockId: string | undefined,
+  userInputNote = false,
+  blockNote?: string,
+  emailUnsent = false,
+): DynamicToolResult | { answers: Record<string, never>; note?: string } {
+  if (responseKind === "user-input") return userInputNote ? { answers: {}, note: USER_MESSAGE_NOTE } : { answers: {} };
+  const value = {
+    status: "skipped",
+    ...(blockId ? { blockId } : {}),
+    next: emailUnsent ? EMAIL_UNSENT_NOTE : USER_MESSAGE_NOTE,
+    ...(blockNote ? { note: blockNote } : {}),
+  };
+  return openBotToolResult(value);
+}
+
+export type UiBlockPromptOutcome = { blockId: string; note?: string | undefined } & (
+  | { status: "answered"; response: UiBlockResponse; preview?: string | undefined }
+  | { status: "skipped" | "expired" }
+);
+
+function blockResultValue(outcome: UiBlockPromptOutcome) {
+  switch (outcome.status) {
+    case "skipped":
+      return { status: outcome.status, blockId: outcome.blockId };
+    case "expired":
+      return {
+        status: outcome.status,
+        blockId: outcome.blockId,
+        next: "The block closed before the user answered. Ask again only if you still need the answer.",
+      };
+    case "answered":
+      return {
+        status: outcome.status,
+        blockId: outcome.blockId,
+        ...outcome.response,
+        ...(outcome.preview
+          ? {
+              preview: outcome.preview,
+              next: "The user edited the preview. For the chosen action, use this text exactly, not your draft.",
+            }
+          : outcome.response.actionId === UI_CONFIRM_EDIT_ACTION_ID
+            ? { next: "The user wants changes to the preview. Ask what to change." }
+            : {}),
+      };
+  }
+}
+
+export function uiBlockPromptResult(outcome: UiBlockPromptOutcome): DynamicToolResult {
+  const value = blockResultValue(outcome);
+  const text = JSON.stringify(outcome.note ? { ...value, note: outcome.note } : value);
+  return {
+    success: outcome.status !== "expired",
+    contentItems: [{ type: "inputText", text }],
+  };
+}
+
+export const API_KEY_FIELD_ID = "key";
+
+export const API_KEY_SCOPE_AGENT = sourceText("status.agent.apiKeyScope.agent");
+
+export function apiKeyFormSpec(input: {
+  name: string;
+  title: string;
+  placeholder?: string | undefined;
+  submit?: string | undefined;
+  vault?: boolean | undefined;
+}): UiBlockSpec | null {
+  const allAgents = sourceText("status.agent.apiKeyScope.vault");
+  return normalizeUiBlockSpec({
+    type: "form",
+    title: input.title,
+    fields: [
+      {
+        id: API_KEY_FIELD_ID,
+        kind: "text",
+        label: input.name,
+        required: true,
+        secret: true,
+        ...(input.placeholder ? { placeholder: input.placeholder } : {}),
+      },
+      ...(input.vault
+        ? [
+            {
+              id: UI_API_KEY_SCOPE_FIELD_ID,
+              kind: "segmented",
+              label: sourceText("status.agent.apiKeyScope.label"),
+              options: [allAgents, API_KEY_SCOPE_AGENT],
+              required: true,
+              value: allAgents,
+            },
+          ]
+        : []),
+    ],
+    ...(input.submit ? { submit: input.submit } : {}),
+  });
+}
+
+export function apiKeyPromptResult(blockId: string, saved: SavedApiKey | null): DynamicToolResult {
+  const value = saved
+    ? {
+        status: "saved",
+        blockId,
+        name: saved.name,
+        path: saved.path,
+        ...(saved.source ? { source: saved.source } : {}),
+        ...(saved.note ? { note: saved.note } : {}),
+      }
+    : { status: "skipped", blockId, next: API_KEY_SKIPPED_NOTE };
+  return openBotToolResult(value);
+}
+
+export type ConfirmedActionOutput = Readonly<Record<string, string>>;
+
+export function confirmedActionPromptResult(blockId: string, output: ConfirmedActionOutput): DynamicToolResult {
+  return openBotToolResult({ ...output, blockId });
+}
+
+export function locationFormSpec(reason: string): UiBlockSpec | null {
+  return normalizeUiBlockSpec({
+    type: "form",
+    title: reason,
+    fields: [
+      {
+        id: UI_LOCATION_FIELD_ID,
+        kind: "text",
+        label: sourceText("status.agent.location.field"),
+        placeholder: sourceText("status.agent.location.placeholder"),
+        secret: true,
+      },
+    ],
+    submit: sourceText("status.agent.location.submit"),
+  });
+}
+
+const LOCATION_USE =
+  "Use it only for this request. Do not repeat the coordinates unless the user asks, and do not save them to memory, files, or messages.";
+
+export function locationPromptResult(blockId: string, response: UiBlockResponse | null): DynamicToolResult {
+  const answer = response?.values?.[UI_LOCATION_FIELD_ID];
+  const text = typeof answer === "string" ? answer.trim() : "";
+  const location = text ? decodeSharedLocationAnswer(text) : null;
+  const value = location
+    ? { status: "shared", blockId, ...location, next: LOCATION_USE }
+    : text
+      ? { status: "shared", blockId, place: text, next: LOCATION_USE }
+      : {
+          status: "declined",
+          blockId,
+          next: "Do not ask again in this turn. Ask the user for a place if you still need one.",
+        };
+  return openBotToolResult(value);
+}
+
+export function healthFormSpec(reason: string, request: UiBlockHealthRequest): UiBlockSpec | null {
+  return normalizeUiBlockSpec({
+    type: "form",
+    title: reason,
+    fields: [
+      {
+        id: UI_HEALTH_FIELD_ID,
+        kind: "text",
+        label: sourceText("status.agent.health.field"),
+        placeholder: sourceText(
+          request.action === "read" ? "status.agent.health.readPlaceholder" : "status.agent.health.writePlaceholder",
+        ),
+        secret: true,
+      },
+    ],
+    submit: sourceText("status.agent.health.submit"),
+  });
+}
+
+const HEALTH_READ_USE =
+  "A missing type has no data or no read access: Apple Health does not say which. Use the data for this request only. Do not save it to memory, files or messages unless the user asks.";
+
+type HealthRow =
+  | { date: string; sum: number }
+  | { date: string; average: number; min: number; max: number }
+  | { date: string; asleep: number; inBed: number; awake: number; core: number; deep: number; rem: number };
+
+interface HealthSeriesResult {
+  unit: HealthUnit;
+  values: HealthRow[];
+  latest?: { value: number; at: string };
+}
+
+interface HealthWorkoutRow {
+  activity: HealthWorkoutActivity;
+  start: string;
+  minutes: number;
+  energyKcal?: number;
+  distanceMeters?: number;
+}
+
+type HealthReadData = Partial<Record<Exclude<HealthType, "workouts">, HealthSeriesResult>> & {
+  workouts?: { list: HealthWorkoutRow[]; more?: true };
+};
+
+type HealthToolResult =
+  | { status: "declined"; next: string }
+  | { status: "expired"; next: string }
+  | { status: "notSaved"; text: string; next: string }
+  | { status: "saved"; entries: { type: HealthType; status: HealthWriteResult | undefined }[]; next: string }
+  | { status: "shared"; text: string; next: string }
+  | {
+      status: "shared";
+      timeZone: string;
+      interval: HealthInterval;
+      start: string;
+      end: string;
+      data: HealthReadData;
+      noData?: HealthType[];
+      next: string;
+    };
+
+function datedRows<T>(
+  buckets: readonly string[],
+  values: readonly (T | null)[] | undefined,
+  row: (date: string, value: T) => HealthRow,
+): HealthRow[] | null {
+  if (!values) return null;
+  const rows = buckets.flatMap((date, index) => {
+    const value = values[index];
+    return value === null || value === undefined ? [] : [row(date, value)];
+  });
+  return rows.length > 0 ? rows : null;
+}
+
+function healthSeries(type: Exclude<HealthType, "workouts">, answer: HealthReadAnswer): HealthRow[] | null {
+  if (type === "sleep")
+    return datedRows(answer.buckets, answer.sleep, (date, [asleep, inBed, awake, core, deep, rem]) => ({
+      date,
+      asleep,
+      inBed,
+      awake,
+      core,
+      deep,
+      rem,
+    }));
+  if (type === "mindfulMinutes" || isHealthTotalType(type))
+    return datedRows(answer.buckets, answer.totals[type], (date, sum) => ({ date, sum }));
+  return datedRows(answer.buckets, answer.ranges[type], (date, [average, min, max]) => ({ date, average, min, max }));
+}
+
+function healthWorkouts(answer: HealthReadAnswer): HealthWorkoutRow[] {
+  return (answer.workouts ?? []).map(([activity, start, minutes, energyKcal, distanceMeters]) => ({
+    activity,
+    start,
+    minutes,
+    ...(energyKcal === null ? {} : { energyKcal }),
+    ...(distanceMeters === null ? {} : { distanceMeters }),
+  }));
+}
+
+function healthReadData(request: HealthReadRequest, answer: HealthReadAnswer) {
+  const data: HealthReadData = {};
+  const noData: HealthType[] = [];
+  for (const type of request.types) {
+    if (type === "workouts") {
+      const list = healthWorkouts(answer);
+      if (list.length === 0) noData.push(type);
+      else data.workouts = answer.moreWorkouts ? { list, more: true } : { list };
+      continue;
+    }
+    const values = healthSeries(type, answer);
+    if (!values) {
+      noData.push(type);
+      continue;
+    }
+    const latest = isHealthRangeType(type) ? answer.latest[type] : undefined;
+    data[type] = {
+      unit: HEALTH_UNITS[type],
+      values,
+      ...(latest ? { latest: { value: latest[0], at: latest[1] } } : {}),
+    };
+  }
+  return { data, noData };
+}
+
+function healthAnswerText(response: UiBlockResponse | null): string {
+  const answer = response?.values?.[UI_HEALTH_FIELD_ID];
+  return typeof answer === "string" ? answer.trim() : "";
+}
+
+export function healthAnswered(request: UiBlockHealthRequest, response: UiBlockResponse | null): boolean {
+  const text = healthAnswerText(response);
+  if (!text) return false;
+  if (request.action === "read") return true;
+  return decodeHealthWriteAnswer(text, request.entries.length)?.results.includes("saved") === true;
+}
+
+function healthToolResult(blockId: string, value: HealthToolResult): DynamicToolResult {
+  return openBotToolResult({ blockId, ...value });
+}
+
+const HEALTH_CARD_OPEN_NOTE =
+  "The user has not answered on the iPhone yet. The card stays open in the chat until the user answers it or writes a new message, you show a new card or question in this chat, or OpenBot restarts.";
+
+export function healthCardOpenNote(request: UiBlockHealthRequest): string {
+  return request.action === "read"
+    ? `${HEALTH_CARD_OPEN_NOTE} When the user shares the data, a message in this chat says so, with no values. Then call read_health again with the same types, start and interval: that call returns the data at once, with no new card. Do not call it before that message. End your turn unless other work does not need the data.`
+    : `${HEALTH_CARD_OPEN_NOTE} When the user answers, a message in this chat says which entries were saved. Do not call write_health for these entries again before that message: they can be saved twice. Do not say that they are saved. End your turn unless other work does not need them.`;
+}
+
+export function healthExpiredResult(blockId: string, request: UiBlockHealthRequest): DynamicToolResult {
+  const next =
+    request.action === "read"
+      ? "The user did not answer in time and the card is closed. Do not call read_health again in this run. Say in your report that the Health data is missing."
+      : "The user did not answer in time and the card is closed. The iPhone can still have saved the entries. Do not call write_health for them again in this run. Say in your report that the user must look in Apple Health before they are saved again.";
+  return { ...healthToolResult(blockId, { status: "expired", next }), success: false };
+}
+
+export function healthLateAnswerText(
+  title: string,
+  request: UiBlockHealthRequest,
+  response: UiBlockResponse | null,
+): string {
+  const text = healthAnswerText(response);
+  if (!text) return "";
+  const lines = request.action === "read" ? [sourceText("status.agent.health.shared")] : lateWriteLines(request, text);
+  return [title ? quoted(title) : "", ...lines].filter(Boolean).join("\n\n");
+}
+
+function typeWords(type: HealthType): string {
+  return type.replace(/[A-Z]/gu, (letter) => ` ${letter.toLowerCase()}`);
+}
+
+function lateWriteLines(request: HealthWriteRequest, text: string): string[] {
+  const results = decodeHealthWriteAnswer(text, request.entries.length)?.results;
+  const entries = (status: HealthWriteResult) =>
+    request.entries
+      .flatMap((entry, index) =>
+        (results?.[index] ?? "failed") === status ? [`${index + 1}. ${typeWords(entry.type)}`] : [],
+      )
+      .join(", ");
+  const saved = entries("saved");
+  const denied = entries("denied");
+  const failed = entries("failed");
+  return [
+    saved && (denied || failed)
+      ? `${sourceText("status.agent.health.saved")}: ${saved}`
+      : saved && sourceText("status.agent.health.saved"),
+    denied && sourceText("status.agent.health.lateDenied", { entries: denied }),
+    failed && sourceText("status.agent.health.lateFailed", { entries: failed }),
+    results ? "" : sourceText("status.agent.health.lateTyped"),
+  ].filter(Boolean);
+}
+
+function healthResultValue(request: UiBlockHealthRequest, text: string): HealthToolResult {
+  if (!text)
+    return {
+      status: "declined",
+      next: "Do not ask again in this turn. Ask the user for the values in your answer if you still need them.",
+    };
+  if (request.action === "write") {
+    const written = decodeHealthWriteAnswer(text, request.entries.length);
+    if (!written)
+      return {
+        status: "notSaved",
+        text,
+        next: "The user typed an answer and nothing was saved. Read it before you continue.",
+      };
+    return {
+      status: "saved",
+      entries: request.entries.map((entry, index) => ({ type: entry.type, status: written.results[index] })),
+      next: "denied: the user did not allow OpenBot to save this type in Apple Health. Tell the user which entries were not saved.",
+    };
+  }
+  const read = decodeHealthReadAnswer(text);
+  if (!read) return { status: "shared", text, next: HEALTH_READ_USE };
+  const { data, noData } = healthReadData(request, read);
+  return {
+    status: "shared",
+    timeZone: read.timeZone,
+    interval: request.interval,
+    start: request.start,
+    end: request.end,
+    data,
+    ...(noData.length > 0 ? { noData } : {}),
+    next: HEALTH_READ_USE,
+  };
+}
+
+export function healthPromptResult(
+  blockId: string,
+  request: UiBlockHealthRequest,
+  response: UiBlockResponse | null,
+): DynamicToolResult {
+  return healthToolResult(blockId, healthResultValue(request, healthAnswerText(response)));
+}
+
+type VaultRequestArguments = BrowserToolArguments<"request_vault_item">;
+
+export const VAULT_WEBSITE_INVALID =
+  "website must be an HTTP or HTTPS website, such as example.com or http://192.168.1.1.";
+
+const VAULT_REQUEST_WEBSITE_REFUSED = `${VAULT_WEBSITE_INVALID} The Vault keeps only website logins. Tell the user that OpenBot cannot keep this login in the Vault.`;
+
+const VAULT_REQUEST_WEBSITE_CREDENTIALS =
+  "website must not hold a user name or password. Give the website without them, and the user name as username.";
+
+function vaultWebsiteProblem(value: string): string | null {
+  const url = websiteUrl(value);
+  if (!url || !isWebProtocol(url) || !url.hostname) return VAULT_REQUEST_WEBSITE_REFUSED;
+  return url.username || url.password ? VAULT_REQUEST_WEBSITE_CREDENTIALS : null;
+}
+
+const VAULT_REQUEST_PREFILL: Record<VaultRequestArguments["kind"], readonly string[]> = {
+  login: ["website", "username"],
+  card: ["label", "nameOnCard", "expMonth", "expYear"],
+  contact: UI_VAULT_REQUEST_FIELDS.contact,
+};
+
+const VAULT_REQUEST_REQUIRED: readonly UiVaultRequestField[] = ["website", "password", "number", "expiry"];
+
+const VAULT_REQUEST_LABEL = {
+  website: sourceText("status.agent.vaultField.website"),
+  username: sourceText("status.agent.vaultField.username"),
+  password: sourceText("status.agent.vaultField.password"),
+  label: sourceText("status.agent.vaultField.label"),
+  nameOnCard: sourceText("status.agent.vaultField.nameOnCard"),
+  number: sourceText("status.agent.vaultField.number"),
+  expiry: sourceText("status.agent.vaultField.expiry"),
+  securityCode: sourceText("status.agent.vaultField.securityCode"),
+  fullName: sourceText("status.agent.vaultField.fullName"),
+  address: sourceText("status.agent.vaultField.address"),
+  address2: sourceText("status.agent.vaultField.address2"),
+  city: sourceText("status.agent.vaultField.city"),
+  region: sourceText("status.agent.vaultField.region"),
+  postalCode: sourceText("status.agent.vaultField.postalCode"),
+  country: sourceText("status.agent.vaultField.country"),
+  phone: sourceText("status.agent.vaultField.phone"),
+  email: sourceText("status.agent.vaultField.email"),
+} as const satisfies Record<UiVaultRequestField, string>;
+
+function vaultRequestValue(args: VaultRequestArguments, field: UiVaultRequestField): string | undefined {
+  if (field === "expiry")
+    return args.expMonth !== undefined && args.expYear !== undefined
+      ? vaultExpiryText(args.expMonth, args.expYear)
+      : undefined;
+  if (UI_VAULT_SECRET_FIELDS.includes(field)) return undefined;
+  const value = Object.entries(args).find(([key]) => key === field)?.[1];
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+export function vaultRequestFormSpec(args: VaultRequestArguments): UiBlockSpec | string {
+  const allowed = VAULT_REQUEST_PREFILL[args.kind];
+  const misplaced = Object.entries(args).find(
+    ([key, value]) => value !== undefined && key !== "kind" && key !== "title" && !allowed.includes(key),
+  );
+  if (misplaced) return `${misplaced[0]} is not a field of a ${args.kind}. You can fill in: ${allowed.join(", ")}.`;
+  const websiteProblem = args.website?.trim() ? vaultWebsiteProblem(args.website) : null;
+  if (websiteProblem) return websiteProblem;
+  if ((args.expMonth === undefined) !== (args.expYear === undefined)) return "Give expMonth and expYear together.";
+  const fields = UI_VAULT_REQUEST_FIELDS[args.kind].map((id): UiFormField => {
+    const value = vaultRequestValue(args, id);
+    return {
+      id,
+      kind: "text",
+      label: VAULT_REQUEST_LABEL[id],
+      ...(VAULT_REQUEST_REQUIRED.includes(id) ? { required: true } : {}),
+      ...(UI_VAULT_SECRET_FIELDS.includes(id) ? { secret: true } : {}),
+      ...(id === "expiry" ? { placeholder: sourceText("status.agent.vaultExpiryHint") } : {}),
+      ...(value === undefined ? {} : { value }),
+    };
+  });
+  return (
+    normalizeUiBlockSpec({ type: "form", title: args.title, fields, submit: sourceText("status.agent.vaultSave") }) ??
+    "OpenBot could not show this form. Use a shorter title or shorter values and retry."
+  );
+}
+
+export function vaultPromptResult(
+  blockId: string,
+  saved: { id: string; kind: string; name: string } | null,
+): DynamicToolResult {
+  const value = saved
+    ? { status: "saved", blockId, id: saved.id, kind: saved.kind, name: saved.name }
+    : {
+        status: "skipped",
+        blockId,
+        next: "The user closed the form. Tell them in one sentence that nothing was saved. Do not call request_vault_item for this item again unless the user asks.",
+      };
+  return openBotToolResult(value);
+}
+
+const TAKEOVER_SIGN_IN_MISSING_NEXT =
+  "No sign-in came from the user's own device. Take a fresh snapshot. If the page still asks for a sign-in, tell the user in one short sentence that this site accepts only a sign-in from the OpenBot desktop app on their computer, then call request_takeover with reason sign-in-blocked once more so that they can answer the card there. If this result comes again, do not ask again: tell the user and end your turn.";
+
+const TAKEOVER_SIGN_IN_UNCHECKED_NEXT =
+  "OpenBot cannot tell if the site accepted this sign-in. Take a fresh snapshot. If the page still asks for a sign-in, tell the user in one short sentence that the site did not accept the sign-in, and wait for the user. Otherwise continue the task.";
+
+const TAKEOVER_USER_CANCELLED_NEXT =
+  "The user selected Cancel. Do not call submit_secret or request_takeover again for this step, and do not try to get the same result another way. Say in your reply that the user cancelled it, and wait for the user before you try again.";
+
+const TAKEOVER_PAGE_RELOADED =
+  "The page did not answer because a script on it kept running, so OpenBot reloaded it before the user took over. Values that were on the page before the reload are gone.";
+
+const TAKEOVER_PAGE_CLEARED =
+  "OpenBot could not load the page again after the takeover, so it opened a blank page in this tab. Values that were on the page are gone.";
+
+const TAKEOVER_PAGE_CLEARED_NEXT =
+  "Tell the user in one short sentence that the page closed and that this step must be done again. Then open the site again in this tab and repeat the step.";
+
+const TAKEOVER_PAGE_LOADING = "OpenBot is still loading the page again after the takeover.";
+
+const TAKEOVER_PAGE_LOADING_NEXT =
+  "Wait a few seconds, then take a fresh snapshot. While the page loads, a snapshot can say that the page is protected; then wait and try again. Do not call request_takeover again for this step.";
+
+const USER_FINISHED_STEP_NEXT =
+  "The user did this step. Take a fresh snapshot of the page that is open now. If it shows an error or still asks for this value, the step is not complete, and you can call submit_secret again. Otherwise treat the step as done by the user, say so in your reply, and continue the task. Do not open the form again and do not call submit_secret to check the result: that can send the value a second time.";
+
+const USER_FINISHED_PAGE_CLEARED_NEXT =
+  "The user did this step before the page closed. Open the site again in this tab and check if the step is done. Repeat the step only if the site still asks for it.";
+
+export interface UserEndedStep {
+  finished: boolean;
+  tabMoved: boolean;
+}
+
+function userEndedStepNote({ finished, tabMoved }: UserEndedStep, secureInputFailed: string | undefined): string {
+  if (!finished) {
+    const button = secureInputFailed === SUBMIT_BUTTON_NOT_READY ? " OpenBot did not press the button." : "";
+    const page = tabMoved
+      ? "Before that, the tab moved to another page, so the value can be sent already. This does not prove that the site accepted it."
+      : "OpenBot did not see the tab move to another page. This does not prove that nothing was sent: some pages send the value without the button.";
+    return `OpenBot stopped first.${button} The user then took over the page and selected “Cancel”. ${page}`;
+  }
+  const page = tabMoved
+    ? "After OpenBot stopped, the tab moved to another page. This does not prove that the site accepted the step."
+    : "OpenBot did not see the tab move to another page. This does not mean that the step failed: some sites continue on the same page.";
+  return `The user then took over the page and selected “I’m done”, so the step can be complete. ${page}`;
+}
+
+export type TakeoverPageChange = "reloaded" | "cleared" | "loading" | undefined;
+
+export interface ClearedSecretCode {
+  submission: string | null;
+  password: "kept" | "removed" | null;
+  saved: boolean;
+}
+
+function clearedCodeNext({ saved }: ClearedSecretCode): string {
+  const retry = saved
+    ? "call submit_secret once more with the same loginId so that OpenBot fills a new code"
+    : "call submit_secret once more so that the user enters a new code";
+  return `Take a fresh snapshot. If the page shows that the code was wrong or expired, ${retry}; this does not repeat the same submission. Otherwise continue the task. Never ask the user to type the code in the chat.`;
+}
+
+function clearedCodeNote({ submission, password, saved }: ClearedSecretCode): string {
+  const entered = saved ? "filled the saved code" : "entered the code";
+  const sent = submission === "click" ? " and clicked the button" : submission === "enter" ? " and pressed Enter" : "";
+  const passwordNote =
+    password === "kept"
+      ? " The password that OpenBot entered stays in its field."
+      : password === "removed"
+        ? " OpenBot also removed the password from its field."
+        : "";
+  return `OpenBot ${entered}${sent}, but no new page loaded within 5 seconds, so OpenBot removed the code from its field. An empty code field does not mean that nothing was entered. OpenBot cannot tell whether the site accepted the code.${passwordNote}`;
+}
+
+const SECURE_SUBMIT_PAGE_ALERT =
+  "After the submit, the page showed an alert and OpenBot pressed OK. It can say that the sign-in failed: read it, take a fresh snapshot, and tell the user before you try again. Alert text: ";
+
+export function secureSubmitAlertNote(pageAlert: string): string {
+  return `${SECURE_SUBMIT_PAGE_ALERT}${pageAlert}`;
+}
+
+function browserTakeoverNotes(
+  vault: string | undefined,
+  vaultSkipped: string | undefined,
+  signInMissing: boolean,
+  secureInputFailed: string | undefined,
+  page: TakeoverPageChange,
+  clearedCode: ClearedSecretCode | undefined,
+  pageAlert: string | undefined,
+  userEnded: UserEndedStep | undefined,
+) {
+  return {
+    ...(page === "reloaded" ? { page: TAKEOVER_PAGE_RELOADED } : {}),
+    ...(page === "cleared" ? { page: TAKEOVER_PAGE_CLEARED } : {}),
+    ...(page === "loading" ? { page: TAKEOVER_PAGE_LOADING } : {}),
+    ...(clearedCode ? { code: clearedCodeNote(clearedCode) } : {}),
+    ...(vault ? { vault } : {}),
+    ...(vaultSkipped ? { vaultSkipped } : {}),
+    ...(signInMissing ? { signIn: "not-received" } : {}),
+    ...(secureInputFailed === undefined
+      ? {}
+      : {
+          secureInput: `OpenBot could not finish entering the value.${secureInputFailed ? ` ${secureInputFailed}` : ""} The page went to the user.`,
+        }),
+    ...(userEnded ? { user: userEndedStepNote(userEnded, secureInputFailed) } : {}),
+    ...(pageAlert === undefined ? {} : { pageAlert: secureSubmitAlertNote(pageAlert) }),
+  };
+}
+
+export function browserTakeoverLateNotes(
+  vault: string | undefined,
+  vaultSkipped: string | undefined,
+  signInMissing: boolean,
+  secureInputFailed: string | undefined,
+  page: TakeoverPageChange,
+  signInUnchecked = false,
+  clearedCode?: ClearedSecretCode,
+  pageAlert?: string,
+  userEnded?: UserEndedStep,
+): string {
+  const notes = browserTakeoverNotes(
+    vault,
+    vaultSkipped,
+    signInMissing,
+    secureInputFailed,
+    page,
+    clearedCode,
+    pageAlert,
+    userEnded,
+  );
+  const userFinished = userEnded?.finished === true;
+  const next =
+    signInMissing || signInUnchecked || clearedCode || page === "cleared" || page === "loading" || userFinished
+      ? completedTakeoverNext(signInMissing, signInUnchecked, clearedCode, page, userFinished)
+      : undefined;
+  if (Object.keys(notes).length === 0 && next === undefined) return "";
+  return JSON.stringify(next === undefined ? notes : { ...notes, next });
+}
+
+function completedTakeoverNext(
+  signInMissing: boolean,
+  signInUnchecked: boolean,
+  clearedCode: ClearedSecretCode | undefined,
+  page: TakeoverPageChange,
+  userFinished: boolean,
+) {
+  if (signInMissing) return TAKEOVER_SIGN_IN_MISSING_NEXT;
+  if (page === "cleared") return userFinished ? USER_FINISHED_PAGE_CLEARED_NEXT : TAKEOVER_PAGE_CLEARED_NEXT;
+  if (page === "loading")
+    return userFinished ? `${TAKEOVER_PAGE_LOADING_NEXT} ${USER_FINISHED_STEP_NEXT}` : TAKEOVER_PAGE_LOADING_NEXT;
+  if (signInUnchecked) return TAKEOVER_SIGN_IN_UNCHECKED_NEXT;
+  if (userFinished) return USER_FINISHED_STEP_NEXT;
+  return clearedCode ? clearedCodeNext(clearedCode) : "Take a fresh snapshot and continue the task.";
+}
+
+export function browserTakeoverResult(
+  decision: RespondToBrowserTakeoverInput["decision"],
+  vault?: string,
+  vaultSkipped?: string,
+  signInMissing = false,
+  userCancelled = false,
+  secureInputFailed?: string,
+  page: TakeoverPageChange = undefined,
+  signInUnchecked = false,
+  clearedCode?: ClearedSecretCode,
+  pageAlert?: string,
+  userEnded?: UserEndedStep,
+): DynamicToolResult {
+  return openBotToolResult({
+    status: decision === "complete" ? "completed" : "cancelled",
+    ...browserTakeoverNotes(
+      vault,
+      vaultSkipped,
+      signInMissing,
+      secureInputFailed,
+      page,
+      clearedCode,
+      pageAlert,
+      userEnded,
+    ),
+    ...(decision === "complete"
+      ? { next: completedTakeoverNext(signInMissing, signInUnchecked, clearedCode, page, userEnded?.finished === true) }
+      : userCancelled
+        ? { next: TAKEOVER_USER_CANCELLED_NEXT }
+        : {}),
+  });
+}
+
+const TAKEOVER_BLOCKS_TOOLS_UNTIL_ANSWER =
+  "Do not call browser tools again until the user answers the card. When nobody answers, the card closes by itself within about one hour, and then the browser tools work again.";
+
+const ROUTINE_TAKEOVER_STAYS =
+  "A routine run asked for this step, so the card stays open until the user answers it or the routine runs again.";
+
+export const ROUTINE_TAKEOVER_BLOCKS_ITS_CHAT = `Do not call browser tools again until the user answers the card. ${ROUTINE_TAKEOVER_STAYS}`;
+
+export const ROUTINE_TAKEOVER_BLOCKS_OTHER_CHAT = `${ROUTINE_TAKEOVER_STAYS} To continue in this chat, open the page in a new tab with open, or call request_takeover on this tab when the user must do the step: the card then moves to this chat.`;
+
+export function browserTakeoverBlocksTools(
+  reason: BrowserTakeoverReason | undefined,
+  task?: string,
+  until = TAKEOVER_BLOCKS_TOOLS_UNTIL_ANSWER,
+): string {
+  const place = task === undefined ? "one of your chats" : `your task “${task}”, not in this chat,`;
+  const opened = task === undefined ? "that chat" : "that task";
+  const waits =
+    task === undefined
+      ? "waits for the user in one of your chats"
+      : `waits for the user in your task “${task}”, not in this chat`;
+  const openTask = task === undefined ? "" : "open that task, ";
+  return reason === "sign-in-blocked"
+    ? `Browser tools are unavailable during user takeover. A browser card in ${place} asks the user to sign in on their own computer. Tell the user in one or two short sentences to open ${opened} in the OpenBot desktop app, select “Sign in on this computer” on the card, sign in in the window that opens, and then select “Done” in OpenBot. When that window is closed, OpenBot shows “Open the sign-in window”. Name “I’m done” only when the user says that the card has no “Sign in on this computer”. “Cancel” stops the step. ${until}`
+    : `Browser tools are unavailable during user takeover. A browser card ${waits}. Tell the user in one short sentence to ${openTask}finish the browser step and select “I’m done” on that card, or “Cancel” to stop it. ${until}`;
+}
+
+export type SavedLoginSkip = "not-connected" | "no-password" | "no-authenticator-key" | "unreadable";
+
+const SAVED_LOGIN_SKIP_REASONS: Record<SavedLoginSkip, string> = {
+  "not-connected": "no connected password manager or OpenBot Vault has saved logins that OpenBot can read now",
+  "no-password": "the saved login has no password for this site",
+  "no-authenticator-key": "the saved login has no authenticator key for this site",
+  unreadable: "OpenBot could not read the password manager",
+};
+
+export interface OtherSiteLogin {
+  website: string;
+  fieldSite: string;
+}
+
+function otherSiteLoginReason({ website, fieldSite }: OtherSiteLogin): string {
+  const sites = vaultWebsiteAddresses(website).flatMap((address) => {
+    const url = websiteUrl(address);
+    return url && isWebProtocol(url) ? [url.origin] : [];
+  });
+  return `it is saved for ${sites.join(", ") || "another site"}, and the field is on ${fieldSite}. OpenBot does not fill it there`;
+}
+
+export function otherSiteLoginNote(loginId: string, login: OtherSiteLogin): string {
+  return `the id ${loginId} is correct, but ${otherSiteLoginReason(login)}. Tell the user this reason. With status completed, the user did this step in the password card instead. Use another login only when list_logins shows it for this page and it is the account for the task. Do not save this login for the other site yourself: the user decides that.`;
+}
+
+export function unknownLoginNote(loginId: string, fieldSite: string): string {
+  const wrongId = `no saved login for this site has the id ${loginId}. Call list_logins and give the id of a login exactly as list_logins shows it, with its prefix, for example ${OPENBOT_VAULT_LOGIN_PREFIX}.`;
+  if (loginId.startsWith(OPENBOT_VAULT_LOGIN_PREFIX)) return wrongId;
+  return `${wrongId} The field is on ${fieldSite}. When the id is already exact, the login can be saved for another site, and OpenBot does not fill it here: tell the user this reason.`;
+}
+
+export function wrongFieldNext(password: boolean): string {
+  const [value, card] = password
+    ? ["password", "without loginId, so that the user types the password in a card"]
+    : ["code", "without loginId and with digits from the page, so that the user types the code in a card"];
+  return `Do not send the same target with the loginId again. Take a fresh snapshot. When the page has another field for the ${value}, call submit_secret with that field and the loginId. When this is the only field for the ${value}, OpenBot cannot fill it: call submit_secret now for this field ${card}, and tell the user why OpenBot did not use the saved login.`;
+}
+
+export function savedLoginWaitNote(loginId: string, skip: SavedLoginSkip): string {
+  return loginWaitNote(loginId, SAVED_LOGIN_SKIP_REASONS[skip]);
+}
+
+export function otherSiteLoginWaitNote(loginId: string, login: OtherSiteLogin): string {
+  return loginWaitNote(loginId, otherSiteLoginReason(login));
+}
+
+function loginWaitNote(loginId: string, reason: string): string {
+  return `OpenBot did not fill saved login ${loginId}: ${reason}. The card stays open, and the user can type the value in it or cancel it. Tell the user this reason one time, in one short sentence, with what to check in the OpenBot Vault or in their password manager. Do not change the request while the card is open.`;
+}
+
+export function savedLoginStoppedNote(loginId: string, reason: string): string {
+  return `OpenBot started to fill saved login ${loginId} and could not finish. ${reason} The page is now locked for you and open for the user, who can complete the step there. First write this reason to the user in one short sentence. Then do what next says. A submit_secret call while the card is open only waits for the user: it does not enter or send the login again.`;
+}
+
+export interface TakeoverWaitNotes {
+  vaultSkipped?: string;
+  secureInput?: string;
+  message?: string;
+}
+
+export const TAKEOVER_RELEASED_BY_MESSAGE =
+  "The user sent a new message while this card was open. Read that message and answer it first.";
+
+export function browserTakeoverWaitingResult(
+  tool: string,
+  tabId: string,
+  notes: TakeoverWaitNotes = {},
+): DynamicToolResult {
+  const value = {
+    status: "waiting",
+    ...notes,
+    next: `The user has not finished yet. The card stays open. Call ${tool} again now with tabId "${tabId}" to keep waiting for it; that call does not show a new card. Do not end your turn: the card closes when the turn ends.`,
+  };
+  return openBotToolResult(value);
+}
+
+export function ownerCardWaitingResult(tool: string): DynamicToolResult {
+  const value = {
+    status: "waiting",
+    next: `The owner has not answered the card yet. The card stays open. Call ${tool} again now with the same arguments to keep waiting for the answer; that call does not show a new card. Do not end your turn: the card closes when the turn ends.`,
+  };
+  return openBotToolResult(value);
+}
+
+export function hiddenMcpToolWaitingResult(): DynamicToolResult {
+  const value = {
+    status: "waiting",
+    next: "The user has not answered the approval card yet, and the MCP tool did not run. The card stays open. Call openbot.tool_call again now with the same name and arguments to keep waiting for the answer; that call does not show a new card. Do not end your turn: the card closes when the turn ends.",
+  };
+  return openBotToolResult(value);
+}
+
+export function browserTakeoverReleasedResult(
+  tool: string,
+  tabId: string,
+  notes: TakeoverWaitNotes = {},
+  untilNextRun = false,
+): DynamicToolResult {
+  const closes = untilNextRun
+    ? "When nobody answers, the card closes when this routine runs again, with no message to you."
+    : "When nobody answers for one hour, the card closes by itself, with no message to you, and the browser tools work again.";
+  const value = {
+    status: "waiting",
+    ...notes,
+    next: `The user has not finished yet. The card stays open for the user, and the browser tools of this chat stay unavailable until the user finishes. ${closes} When the user finishes or cancels, the result arrives as the user's next message. Do not call ${tool} again for tab "${tabId}" in this turn. Tell the user in one short sentence that the browser waits for them, and end your turn unless other work does not need the browser.`,
+  };
+  return openBotToolResult(value);
+}
+
+export function browserTakeoverExpiredResult(): DynamicToolResult {
+  const value = {
+    status: "expired",
+    next: "The user did not answer in time, and the card closed. Tell the user in one short sentence what they must do in the browser, and end your turn.",
+  };
+  return openBotToolResult(value);
+}
+
+export function browserUserControlResult(wait: BrowserUserControlWait, tool: string): DynamicToolResult {
+  if (typeof wait === "object")
+    return openBotToolResult({
+      status: "user-control-waiting",
+      waitLeftSeconds: Math.ceil(wait.waitLeftMs / 1_000),
+      note: "The user still controls this tab, so the tool call did not finish.",
+      next: `Call ${tool} again now with the same arguments to keep waiting. Do not end your turn: OpenBot cannot continue your work by itself after that. When the user gives the tab back, the answer says so.`,
+    });
+  if (wait === "held")
+    return openBotToolResult({
+      status: "user-control-held",
+      note: "The user still controls this tab, so the tool call did not finish. OpenBot does not wait for the user any more in this turn.",
+      next: "Do not use this tab again in this turn. Tell the user in one short sentence what you need on the page, and that they must select “I’m done” in the browser, if it shows that button, and then send you a message. End your turn unless other work does not need this tab.",
+    });
+  return openBotToolResult({
+    status: "user-control-ended",
+    note: "The user controlled this tab and may have changed the page. The tool call did not run.",
+    next: "Take a fresh snapshot before you act on this tab again.",
+  });
+}
+
+export function browserTakeoverError(
+  message = "OpenBot could not create a browser takeover request.",
+): DynamicToolResult {
+  return {
+    success: false,
+    contentItems: [{ type: "inputText", text: message }],
+  };
+}
+
+export function permissionApproval({
+  requestId,
+  agentId,
+  threadId,
+  turnId,
+  command = null,
+  cwd = null,
+  reason,
+  permissions = null,
+}: Pick<AgentApproval, "requestId" | "agentId" | "threadId" | "turnId" | "reason"> & {
+  [Field in "command" | "cwd" | "permissions"]?: AgentApproval[Field] | undefined;
+}): AgentApproval {
+  return {
+    requestId,
+    agentId,
+    threadId,
+    turnId,
+    kind: "permissions",
+    command,
+    cwd,
+    reason,
+    grantRoot: null,
+    permissions,
+  };
+}
+
+export function approvalPermissions(params: unknown): AgentApprovalPermissions {
+  const permissions = getRecord(params, "permissions");
+  const fileSystem = getRecord(permissions, "fileSystem");
+  const network = getRecord(permissions, "network");
+  const read = getArray(fileSystem, "read").filter(isString);
+  const write = getArray(fileSystem, "write").filter(isString);
+  return {
+    fileSystem: { read, write },
+    network: network?.enabled === true,
+  };
+}

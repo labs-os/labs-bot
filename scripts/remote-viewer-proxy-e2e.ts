@@ -1,0 +1,165 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { request } from "node:http";
+import { connect } from "node:net";
+import { join, resolve } from "node:path";
+import { TEAM_API_ROUTES } from "@openbot/contracts/team-api-routes";
+import { Effect } from "effect";
+import { RemoteWorkflowError } from "../src/main/remote-service-effects";
+import { RemoteViewerProxy } from "../src/main/remote-viewer-proxy";
+
+const ROOT = resolve(import.meta.dirname, "..");
+const OUT = join(ROOT, ".openbot-build/remote-viewer-proxy-e2e");
+const SESSION = "session-1";
+const REFUSED_SESSION = "session-2";
+const VIEWER = TEAM_API_ROUTES.remoteScreen.viewer(SESSION);
+
+const transport = Object.assign(new EventEmitter(), { sendDesktop: () => Effect.void });
+const fetched: { serverId: string; path: string }[] = [];
+const proxy = new RemoteViewerProxy({
+  transport,
+  fetchResource: (serverId, path) =>
+    Effect.gen(function* () {
+      fetched.push({ serverId, path });
+      if (path.includes(REFUSED_SESSION)) return yield* new RemoteWorkflowError({ cause: new Error("refused") });
+      return new Response(`<script src="${TEAM_API_ROUTES.remoteScreen.prefix}/app.js"></script>`, {
+        headers: { "content-type": "text/html" },
+      });
+    }),
+});
+
+interface Reply {
+  status: number;
+  body: string;
+}
+
+function send(url: URL): Promise<Reply> {
+  return new Promise((done, fail) => {
+    const call = request(url, (response) => {
+      let body = "";
+      response.setEncoding("utf8");
+      response.on("data", (chunk: string) => {
+        body += chunk;
+      });
+      response.on("end", () => done({ status: response.statusCode ?? 0, body }));
+    });
+    call.on("error", fail);
+    call.end();
+  });
+}
+
+function upgrade(url: URL): Promise<number> {
+  return new Promise((done, fail) => {
+    const socket = connect(Number(url.port), url.hostname, () => {
+      socket.write(
+        `GET ${url.pathname} HTTP/1.1\r\nHost: ${url.host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n` +
+          "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n",
+      );
+    });
+    let head = "";
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk: string) => {
+      head += chunk;
+      const status = /^HTTP\/1\.1 (\d{3})/u.exec(head)?.[1];
+      if (status === undefined) return;
+      socket.destroy();
+      done(Number(status));
+    });
+    socket.on("error", fail);
+  });
+}
+
+const checks: { name: string; ok: boolean; detail: unknown }[] = [];
+function check(name: string, ok: boolean, detail: unknown): void {
+  checks.push({ name, ok, detail });
+  process.stdout.write(`${ok ? "ok" : "not ok"} ${name}\n`);
+}
+
+try {
+  const urlA = new URL(await Effect.runPromise(proxy.viewerUrl("server-a", VIEWER)));
+  const urlB = new URL(await Effect.runPromise(proxy.viewerUrl("server-b", VIEWER)));
+  const [, tokenA] = urlA.pathname.split("/");
+  const [, tokenB] = urlB.pathname.split("/");
+  const at = (token: string | undefined, serverId: string, path: string) =>
+    new URL(`/${token}/${serverId}${path}`, urlA.origin);
+
+  const page = await send(urlA);
+  check(
+    "the viewer page of a server loads, and its remote-screen paths hold that server's secret",
+    page.status === 200 &&
+      page.body.includes(`/${tokenA}/server-a${TEAM_API_ROUTES.remoteScreen.prefix}/app.js`) &&
+      fetched.at(-1)?.serverId === "server-a",
+    { status: page.status, body: page.body },
+  );
+
+  check("each server has its own path secret", typeof tokenA === "string" && tokenA !== tokenB, {
+    sameSecret: tokenA === tokenB,
+  });
+
+  const fetchesBefore = fetched.length;
+  const crossed = await send(at(tokenA, "server-b", VIEWER));
+  const noSecret = await send(new URL(`/server-a${VIEWER}`, urlA.origin));
+  const wrongSecret = await send(at("0".repeat(32), "server-a", VIEWER));
+  const otherRoute = await send(at(tokenA, "server-a", TEAM_API_ROUTES.compatibility));
+  check(
+    "a path with the secret of another server, with no secret, with a wrong secret, or to a route that is not remote-screen gets 404 and reaches no server",
+    [crossed, noSecret, wrongSecret, otherRoute].every((reply) => reply.status === 404) &&
+      fetched.length === fetchesBefore,
+    {
+      crossed: crossed.status,
+      noSecret: noSecret.status,
+      wrongSecret: wrongSecret.status,
+      otherRoute: otherRoute.status,
+    },
+  );
+
+  const refusedRoot = TEAM_API_ROUTES.remoteScreen.session(REFUSED_SESSION);
+  const refusedViewer = await send(at(tokenA, "server-a", `${refusedRoot}/viewer`));
+  const refusedStream = await send(at(tokenA, "server-a", `${refusedRoot}/moonlight/stream.html?hostId=1`));
+  const refusedFile = await send(at(tokenA, "server-a", `${refusedRoot}/moonlight/stream.js`));
+  const tellsApp = (reply: Reply) =>
+    reply.status === 502 &&
+    reply.body.includes("parent.postMessage") &&
+    reply.body.includes(`"sessionId":"${REFUSED_SESSION}","state":"error"`);
+  check(
+    "a viewer page that the server refuses tells the app about the error, and a refused file stays plain text",
+    tellsApp(refusedViewer) &&
+      tellsApp(refusedStream) &&
+      refusedFile.status === 502 &&
+      refusedFile.body === "Remote viewer resource unavailable",
+    { refusedViewer, refusedStream, refusedFile },
+  );
+
+  const tunnel = await upgrade(at(tokenA, "server-a", TEAM_API_ROUTES.compatibility));
+  const crossedTunnel = await upgrade(
+    at(tokenB, "server-a", `${TEAM_API_ROUTES.remoteScreen.sessions}/${SESSION}/stream`),
+  );
+  check(
+    "a WebSocket to a route that is not a stream, or with the secret of another server, gets 404",
+    tunnel === 404 && crossedTunnel === 404,
+    { tunnel, crossedTunnel },
+  );
+
+  const stalledSocket = connect(Number(urlA.port), urlA.hostname);
+  await new Promise<void>((resolve, reject) => {
+    stalledSocket.once("connect", resolve);
+    stalledSocket.once("error", reject);
+  });
+  stalledSocket.write(
+    `POST ${urlA.pathname} HTTP/1.1\r\nHost: ${urlA.host}\r\nContent-Length: 100\r\nConnection: keep-alive\r\n\r\npartial`,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  const stopStarted = performance.now();
+  await Effect.runPromise(proxy.stop());
+  const stopMs = Math.round((performance.now() - stopStarted) * 10) / 10;
+  stalledSocket.destroy();
+  check("stopping the proxy with an open keep-alive request finishes promptly", stopMs < 500, { stopMs });
+} finally {
+  await Effect.runPromise(proxy.stop());
+  mkdirSync(OUT, { recursive: true });
+  writeFileSync(join(OUT, "report.json"), `${JSON.stringify({ checks }, null, 2)}\n`);
+}
+
+assert.ok(checks.length > 0 && checks.every((entry) => entry.ok), "A remote viewer proxy check failed.");
+process.stdout.write(`remote-viewer-proxy-e2e: ${checks.length} checks passed\n`);

@@ -1,0 +1,311 @@
+import { chatVisualReply } from "@openbot/contracts/chat-visual";
+import { type ChannelMessage, type ConversationMessage, isAgentAnswer } from "@openbot/contracts/ipc";
+import { markdownPreviewSource } from "@openbot/contracts/markdown-preview-text";
+import { cleanAgentMessageText } from "@openbot/team-client/agent-message-text";
+import type { LatestPageState } from "../../workspace/model/conversation-store";
+import { isTurnThought, type TurnStepLine, type TurnStepLines } from "../../workspace/model/turn-step-lines";
+import { messageTime } from "./message-time";
+import { NO_CHANGED_INDEX, oneChangedIndex } from "./one-changed-index";
+
+export type TurnThinkingStep =
+  | { id: string; kind: "thought"; text: string; createdAt: string; streaming: boolean }
+  | { id: string; kind: "progress"; text: string; error?: string | undefined };
+
+const NO_IDS: ReadonlySet<string> = new Set();
+
+export function turnThinkingSteps(
+  messages: readonly ConversationMessage[],
+  turnId: string,
+  lines: readonly TurnStepLine[],
+  bubbles: ReadonlySet<string>,
+): TurnThinkingStep[] {
+  const thoughts = messages.filter((message) => message.turnId === turnId && isTurnThought(message));
+  const hidden = lines.length > 0 || thoughts.some((message) => !bubbles.has(message.id)) ? bubbles : NO_IDS;
+  const known = new Set(thoughts.map((message) => message.id));
+  const thoughtBefore = (line: TurnStepLine) => {
+    if (line.startedAt === undefined) return line.after !== null && known.has(line.after) ? line.after : null;
+    const startedAt = messageTime(line.startedAt);
+    return thoughts.findLast((message) => messageTime(message.createdAt) <= startedAt)?.id ?? null;
+  };
+  const byThought = new Map<string | null, TurnThinkingStep[]>();
+  for (const line of lines) {
+    const after = thoughtBefore(line);
+    const group = byThought.get(after) ?? [];
+    group.push({ id: line.id, kind: "progress", text: line.text, error: line.error });
+    byThought.set(after, group);
+  }
+  const linesAfter = (id: string | null) => byThought.get(id) ?? [];
+  const steps = [...linesAfter(null)];
+  for (const message of thoughts) {
+    if (!hidden.has(message.id))
+      steps.push({
+        id: message.id,
+        kind: "thought",
+        text: markdownPreviewSource(cleanAgentMessageText(message.text).trim()),
+        createdAt: message.createdAt,
+        streaming: message.status === "streaming",
+      });
+    steps.push(...linesAfter(message.id));
+  }
+  return steps;
+}
+
+export function turnStartLoaded(messages: readonly ConversationMessage[], turnId: string): boolean {
+  return messages.findIndex((message) => message.turnId === turnId) > 0;
+}
+
+export type RunningTurnProof = "confirmed" | "offline" | "checking" | "failed" | "unconfirmed";
+
+export function runningTurnProof(turn: {
+  connected: boolean;
+  latestPage: LatestPageState;
+  turnId: string | null;
+  liveTurnId: string | null;
+}): RunningTurnProof {
+  if (!turn.connected) return "offline";
+  if (turn.latestPage === "current") return "confirmed";
+  if (turn.latestPage === "loading") return "checking";
+  if (turn.turnId !== null && turn.liveTurnId === turn.turnId) return "confirmed";
+  return turn.latestPage === "failed" ? "failed" : "unconfirmed";
+}
+
+export function latestTurnId(messages: readonly ConversationMessage[]): string | null {
+  return messages.findLast((message) => message.turnId)?.turnId ?? null;
+}
+
+interface TurnClock {
+  startedAt?: number;
+  measuredStartedAt?: number;
+  firstOutputAt?: number;
+  endedAt?: number;
+}
+
+function tick(clock: TurnClock, message: ConversationMessage, at: number, output: boolean): void {
+  clock.startedAt = Math.min(clock.startedAt ?? at, at);
+  if (output) {
+    clock.firstOutputAt = Math.min(clock.firstOutputAt ?? at, at);
+    clock.endedAt = Math.max(clock.endedAt ?? at, at);
+  }
+  const measured = message.turnStartedAt === undefined ? Number.NaN : messageTime(message.turnStartedAt);
+  if (Number.isFinite(measured)) clock.measuredStartedAt = Math.min(clock.measuredStartedAt ?? measured, measured);
+}
+
+function clockStart(clock: TurnClock): number | undefined {
+  if (clock.measuredStartedAt === undefined) return clock.startedAt;
+  return Math.min(clock.measuredStartedAt, clock.firstOutputAt ?? clock.measuredStartedAt);
+}
+
+export function turnTimes(
+  messages: readonly ConversationMessage[],
+  turnId: string,
+): { startedAt: number; endedAt: number } | null {
+  const clock: TurnClock = {};
+  for (const message of messages) {
+    if (message.turnId !== turnId) continue;
+    const at = messageTime(message.createdAt);
+    if (!Number.isFinite(at)) continue;
+    tick(clock, message, at, isAgentAnswer(message) || isTurnThought(message));
+  }
+  const startedAt = clockStart(clock);
+  return startedAt === undefined ? null : { startedAt, endedAt: Math.max(startedAt, clock.endedAt ?? startedAt) };
+}
+
+export interface TurnStepsSummary {
+  turnId: string;
+  steps: number;
+  seconds: number | null;
+}
+
+export function thinkingRowId(turnId: string): string {
+  return `thinking:${turnId}`;
+}
+
+function silentAnswer(message: ConversationMessage): boolean {
+  return (
+    message.author === "assistant" &&
+    message.itemType !== "commentary" &&
+    message.status === "completed" &&
+    !message.text.trim() &&
+    !message.attachments?.length &&
+    !message.imageGeneration &&
+    !message.videoGeneration &&
+    !message.questionPrompt
+  );
+}
+
+interface TurnTally extends TurnClock {
+  thoughts: number;
+  bubbles: number;
+  thoughtRowId: string;
+  answerId: string | null;
+  silent: boolean;
+}
+
+function tallyTurns<T>(
+  items: readonly T[],
+  bubbles: ReadonlySet<string>,
+  read: (item: T) => { rowId: string; message: ConversationMessage } | null,
+): Map<string, TurnTally> {
+  const turns = new Map<string, TurnTally>();
+  for (const item of items) {
+    const entry = read(item);
+    const turnId = entry?.message.turnId;
+    if (!entry || !turnId) continue;
+    const { message } = entry;
+    const thought = isTurnThought(message);
+    const answer = !thought && isAgentAnswer(message);
+    let turn = turns.get(turnId);
+    if (!turn) {
+      turn = { thoughts: 0, bubbles: 0, thoughtRowId: "", answerId: null, silent: false };
+      turns.set(turnId, turn);
+    }
+    if (thought) {
+      if (turn.thoughts === 0) turn.thoughtRowId = entry.rowId;
+      turn.thoughts += 1;
+      if (bubbles.has(message.id)) turn.bubbles += 1;
+    } else if (answer) {
+      if (turn.answerId === null || !chatVisualReply(message)) turn.answerId = entry.rowId;
+    } else if (silentAnswer(message)) turn.silent = true;
+    const at = messageTime(message.createdAt);
+    if (!Number.isFinite(at)) continue;
+    tick(turn, message, at, thought || answer);
+  }
+  return turns;
+}
+
+function listedSteps(turn: TurnTally, lines: number): number {
+  const steps = turn.thoughts - turn.bubbles + lines;
+  return steps > 0 ? steps : turn.thoughts;
+}
+
+function turnSeconds(turn: TurnTally): number | null {
+  const start = clockStart(turn);
+  return start === undefined ? null : Math.round((Math.max(start, turn.endedAt ?? 0) - start) / 1000);
+}
+
+interface TurnSummaryCacheEntry {
+  messages: readonly ConversationMessage[];
+  activeTurnId: string | null;
+  withLiveAnswer: boolean;
+  lines: TurnStepLines;
+  bubbles: ReadonlySet<string>;
+  result: ReadonlyMap<string, TurnStepsSummary>;
+}
+
+const RECENT_TURN_SUMMARIES = 4;
+const recentTurnSummaries: TurnSummaryCacheEntry[] = [];
+
+function rememberTurnSummaries(entry: TurnSummaryCacheEntry): void {
+  const known = recentTurnSummaries.findIndex((item) => item.messages === entry.messages);
+  if (known >= 0) recentTurnSummaries.splice(known, 1);
+  recentTurnSummaries.unshift(entry);
+  recentTurnSummaries.length = Math.min(recentTurnSummaries.length, RECENT_TURN_SUMMARIES);
+}
+
+function sameTurnTallyMessage(before: ConversationMessage, after: ConversationMessage): boolean {
+  return (
+    before.id === after.id &&
+    before.turnId === after.turnId &&
+    before.createdAt === after.createdAt &&
+    before.turnStartedAt === after.turnStartedAt &&
+    before.status === after.status &&
+    isTurnThought(before) === isTurnThought(after) &&
+    isAgentAnswer(before) === isAgentAnswer(after) &&
+    Boolean(chatVisualReply(before)) === Boolean(chatVisualReply(after)) &&
+    silentAnswer(before) === silentAnswer(after)
+  );
+}
+
+export function summarizeTurns(
+  messages: readonly ConversationMessage[],
+  activeTurnId: string | null,
+  withLiveAnswer: boolean,
+  lines: TurnStepLines,
+  bubbles: ReadonlySet<string>,
+  previous?: ReadonlyMap<string, TurnStepsSummary>,
+): ReadonlyMap<string, TurnStepsSummary> {
+  for (const entry of recentTurnSummaries) {
+    if (
+      entry.activeTurnId !== activeTurnId ||
+      entry.withLiveAnswer !== withLiveAnswer ||
+      entry.lines !== lines ||
+      entry.bubbles !== bubbles
+    )
+      continue;
+    const index = oneChangedIndex(entry.messages, messages);
+    if (index === null) continue;
+    if (index === NO_CHANGED_INDEX)
+      return entry.result === previous ? entry.result : keptSummaries(entry.result, previous);
+    const before = entry.messages[index];
+    const after = messages[index];
+    if (before && after && sameTurnTallyMessage(before, after)) {
+      const kept = entry.result === previous ? entry.result : keptSummaries(entry.result, previous);
+      rememberTurnSummaries({ ...entry, messages, result: kept });
+      return kept;
+    }
+    break;
+  }
+  const turns = tallyTurns(messages, bubbles, (message) =>
+    !withLiveAnswer && message.turnId === activeTurnId ? null : { rowId: message.id, message },
+  );
+  const summaries = new Map<string, TurnStepsSummary>();
+  for (const [turnId, turn] of turns) {
+    const steps = listedSteps(turn, lines[turnId]?.length ?? 0);
+    if (steps === 0) continue;
+    if (turnId === activeTurnId) {
+      if (turn.answerId) summaries.set(turn.answerId, { turnId, steps, seconds: null });
+      continue;
+    }
+    const rowId = turn.answerId ?? (turn.thoughts > 0 && !turn.silent ? thinkingRowId(turnId) : null);
+    if (rowId) summaries.set(rowId, { turnId, steps, seconds: turnSeconds(turn) });
+  }
+  const kept = keptSummaries(summaries, previous);
+  rememberTurnSummaries({ messages, activeTurnId, withLiveAnswer, lines, bubbles, result: kept });
+  return kept;
+}
+
+export function answerlessTurnSummaries(
+  summaries: ReadonlyMap<string, TurnStepsSummary> | undefined,
+): ReadonlyMap<string, TurnStepsSummary> | undefined {
+  if (!summaries) return undefined;
+  return new Map([...summaries].filter(([rowId, summary]) => rowId === thinkingRowId(summary.turnId)));
+}
+
+export function channelTurnSummaries(
+  messages: readonly ChannelMessage[],
+  running: (turnId: string, agentId: string) => boolean,
+  withAnswers: boolean,
+  lines: TurnStepLines,
+  bubbles: ReadonlySet<string>,
+  previous?: ReadonlyMap<string, TurnStepsSummary>,
+): ReadonlyMap<string, TurnStepsSummary> {
+  const authors = new Map<string, string>();
+  const turns = tallyTurns(messages, bubbles, (entry) => {
+    if (entry.author.kind !== "agent") return null;
+    if (entry.message.turnId) authors.set(entry.message.turnId, entry.author.id);
+    return { rowId: entry.id, message: entry.message };
+  });
+  const summaries = new Map<string, TurnStepsSummary>();
+  for (const [turnId, turn] of turns) {
+    const agentId = authors.get(turnId);
+    if (turn.thoughts === 0 || !agentId) continue;
+    const live = running(turnId, agentId);
+    const rowId = turn.answerId ? (withAnswers ? turn.answerId : null) : turn.silent || live ? null : turn.thoughtRowId;
+    const steps = listedSteps(turn, lines[turnId]?.length ?? 0);
+    if (rowId) summaries.set(rowId, { turnId, steps, seconds: live ? null : turnSeconds(turn) });
+  }
+  return keptSummaries(summaries, previous);
+}
+
+function keptSummaries(
+  summaries: ReadonlyMap<string, TurnStepsSummary>,
+  previous: ReadonlyMap<string, TurnStepsSummary> | undefined,
+): ReadonlyMap<string, TurnStepsSummary> {
+  const same =
+    previous?.size === summaries.size &&
+    [...summaries].every(([id, summary]) => {
+      const kept = previous.get(id);
+      return kept?.turnId === summary.turnId && kept.steps === summary.steps && kept.seconds === summary.seconds;
+    });
+  return same && previous ? previous : summaries;
+}

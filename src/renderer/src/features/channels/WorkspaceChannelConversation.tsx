@@ -1,0 +1,272 @@
+import type { AgentStatus, BrowserTakeoverRequest, CentralAuthUser } from "@openbot/contracts/ipc";
+import { createMemo, Show, untrack } from "solid-js";
+import { useNavigation } from "../../navigation";
+import { usePlatform } from "../../platform";
+import { useTurns } from "../../turns";
+import { useAuth } from "../account/account-context";
+import { useAgentThreads } from "../agent-threads/agent-threads-context";
+import { useAgents } from "../agents/agents-context";
+import { useBrowserTabs } from "../browser/browser-context";
+import { useConnectors } from "../connectors/connectors-context";
+import { Conversation } from "../conversation/Conversation";
+import { useConversationAppLinks } from "../conversation/conversation-app-links";
+import type { ConversationThreads } from "../conversation/conversation-types";
+import { creditsHoldControls } from "../conversation/credits-hold-controls";
+import { desktopMediaApprovalDefault } from "../conversation/media-approval-default";
+import { trackUsageLimitShown, useUsageLimitAsk } from "../conversation/usage-limit-ask";
+import { useRemoteDesktop } from "../remote-desktop/remote-desktop-context";
+import {
+  remoteRoutineRecovery,
+  serverCanAdminister,
+  serverSendsWebhookTests,
+  serverSetsWebhookDomain,
+  serverSetsWebhookSenderSecret,
+  serverSupportsCapability,
+} from "../servers/server-capabilities";
+import { createServerResponseStyle } from "../servers/server-personality";
+import { useServerScope } from "../servers/server-scope";
+import { useServers } from "../servers/servers-context";
+import { useSettings } from "../settings/settings-context";
+import { isReaderAuthor } from "../team/reader-identity";
+import { usePresence } from "../team/team-context";
+import { useWindowPage } from "../window/window-page-context";
+import { ChannelErrorNotice } from "./ChannelConversationParts";
+import { type ChannelConversationEnvironment, createChannelConversation } from "./channel-conversation";
+import { createChannelSideThreads } from "./channel-side-threads";
+import { channelConversationThreads } from "./channel-threads";
+import { useChannels, useChannelThreadTabs } from "./channels-context";
+
+export function WorkspaceChannelConversation(props: { account: () => CentralAuthUser }) {
+  const channels = useChannels();
+  return (
+    <Show when={channels.openChannelId()} keyed>
+      {(channelId) => <DesktopChannel channelId={channelId} account={props.account} />}
+    </Show>
+  );
+}
+
+function useDesktopChannelEnvironment(): Omit<ChannelConversationEnvironment, "channelId"> {
+  const scope = useServerScope();
+  const auth = useAuth();
+  const { readerMemberId } = usePresence();
+  const { activeServer, hostStatus } = useServers();
+  const { userPausedAgentIds } = useAgents();
+  const { chatRefused } = useAgentThreads();
+  const { approvals, pendingPrompts, usageLimits, heldModels, channelTurns } = useTurns();
+  const takeovers = createMemo(() => {
+    const requests: BrowserTakeoverRequest[] = [];
+    for (const event of Object.values(pendingPrompts()))
+      if (event?.type === "browser-takeover-requested") requests.push(event.request);
+    return requests;
+  });
+  const prompts = createMemo(() =>
+    Object.values(pendingPrompts()).flatMap((event) => (event?.type === "prompt" ? [event] : [])),
+  );
+  return {
+    isOwnSender: (senderId) => {
+      const state = auth.centralAuth();
+      return isReaderAuthor(senderId, {
+        memberId: readerMemberId(),
+        formerMemberIds: hostStatus().formerMemberIds,
+        accountUserId: state.status === "signed_in" ? state.user.id : null,
+        onOwnComputer: activeServer()?.kind === "local",
+      });
+    },
+    connectionReady: () => scope.loaded(),
+    routines: {
+      localHost: () => activeServer()?.kind === "local",
+      onceSchedule: () => serverSupportsCapability(activeServer(), "routines-once-v1"),
+      eventsServerId: () => (serverCanAdminister(activeServer(), "events-v1") ? activeServer()?.id : undefined),
+      routineRecovery: () => remoteRoutineRecovery(activeServer()),
+      webhookTests: () => serverSendsWebhookTests(activeServer()),
+      webhookSenderSecret: () => serverSetsWebhookSenderSecret(activeServer()),
+      webhookDomain: () => serverSetsWebhookDomain(activeServer()),
+    },
+    approvals,
+    takeovers,
+    prompts,
+    channelTurns: () => Object.values(channelTurns()).flat(),
+    chatRefused,
+    pausedAgentIds: userPausedAgentIds,
+    usageLimits,
+    heldModels,
+  };
+}
+
+function DesktopChannel(props: { channelId: string; account: () => CentralAuthUser }) {
+  const channels = useChannels();
+  const tabs = useChannelThreadTabs();
+  const platform = usePlatform();
+  const environment = useDesktopChannelEnvironment();
+  const parentId = untrack(() => props.channelId);
+  const sideThread = createChannelSideThreads(channels, tabs, parentId, environment);
+  const threads = createMemo(() =>
+    platform.secondaryWindow
+      ? undefined
+      : channelConversationThreads({
+          channels,
+          tabs,
+          waits: () => ({
+            approvals: environment.approvals(),
+            prompts: environment.prompts(),
+            takeovers: environment.takeovers(),
+          }),
+          channelId: parentId,
+          archived: channels.state.channels.find((channel) => channel.id === parentId)?.archived === true,
+          sideThread,
+        }),
+  );
+  return (
+    <Show when={channels.state.selectedId} keyed>
+      {(channelId) => (
+        <DesktopChannelConversation
+          channelId={channelId}
+          account={props.account}
+          environment={environment}
+          threads={threads()}
+        />
+      )}
+    </Show>
+  );
+}
+
+function DesktopChannelConversation(props: {
+  channelId: string;
+  account: () => CentralAuthUser;
+  environment: Omit<ChannelConversationEnvironment, "channelId">;
+  threads: ConversationThreads | undefined;
+}) {
+  const channels = useChannels();
+  const platform = usePlatform();
+  const device = () => platform.appInfo()?.platform;
+  const scope = useServerScope();
+  const connectors = useConnectors();
+  const { selectAgent, canOpenAgent, messageFocusRequest } = useNavigation();
+  const { teamPresence } = usePresence();
+  const { activeServer, activeServerId, activeServerSupportsCapability } = useServers();
+  const appLinks = useConversationAppLinks();
+  const { skillsMarketplaceOpen, openMarketplaceApp, generalSettings } = useSettings();
+  const { agentStatus, agentList, allProfiles, updateAgent, setAgentAvatar } = useAgents();
+  const { usageLimits, wholeApproval } = useTurns();
+  const {
+    browserTabs,
+    activeBrowserTabId,
+    browserVisibilitySuspended,
+    browserControlState,
+    activateBrowserTab,
+    closeBrowserTab,
+  } = useBrowserTabs();
+  const { activeRemoteDesktopSession, remoteDesktopWorkspaceVisible, openRemoteDesktopWorkspace } = useRemoteDesktop();
+  const windowPage = useWindowPage();
+  const usageLimitAskFor = useUsageLimitAsk();
+  const usageLimitAsk = createMemo(() => {
+    const page = channels.state.page;
+    if (page?.channel.id !== props.channelId || page.channel.archived) return undefined;
+    const limits = usageLimits();
+    for (const task of page.tasks) {
+      const agentId = task.ownerAgentId ?? page.channel.leadAgentId;
+      if (task.state !== "queued" || !agentId || !(agentId in limits)) continue;
+      const ask = usageLimitAskFor(
+        agentList().find((agent) => agent.id === agentId),
+        true,
+      );
+      if (ask) return { agentId, ask };
+    }
+    return undefined;
+  });
+  const environment = untrack(() => props.environment);
+  const view = createChannelConversation({
+    ...environment,
+    channelId: untrack(() => props.channelId),
+    usageLimitCardAgentId: () => usageLimitAsk()?.agentId,
+  });
+  trackUsageLimitShown(usageLimitAsk);
+  const shownAgentStatus = (): AgentStatus =>
+    scope.loaded() ? agentStatus() : { ...agentStatus(), phase: "starting" };
+  const responseStyle = createServerResponseStyle(activeServer, window.openbot.hostAdmin);
+  return (
+    <Conversation
+      channel={view.source}
+      threads={props.threads}
+      notice={<ChannelErrorNotice />}
+      platform={device()}
+      connectors={connectors.active}
+      onOpenMarketplaceApp={openMarketplaceApp}
+      appSettingOpener={appLinks.appSettingOpener}
+      agentStatus={shownAgentStatus()}
+      agent={undefined}
+      agents={agentList()}
+      mentionAgents={view.mentionAgents()}
+      namedAgents={allProfiles()}
+      canOpenAgent={canOpenAgent}
+      modelOptions={[]}
+      messages={view.messages()}
+      unreadCount={view.unreadCount()}
+      firstUnreadMessageId={view.firstUnreadMessageId()}
+      loaded={view.loaded()}
+      hasOlder={view.hasOlder()}
+      unloadedHistory={view.unloadedHistory()}
+      queue={undefined}
+      browserTabs={browserTabs()}
+      activeBrowserTabId={activeBrowserTabId()}
+      browserVisibilitySuspended={browserVisibilitySuspended()}
+      workspaceCovered={windowPage.conversationCovered()}
+      browserControlState={browserControlState()}
+      server={activeServer()}
+      responseStyle={responseStyle()}
+      presence={teamPresence()}
+      currentUserChatColor={props.account().chatColor}
+      isOwnSender={environment.isOwnSender}
+      browserEnabled={!platform.landingPreview && activeServerSupportsCapability("browser-control")}
+      openLinksInBrowser={generalSettings().externalLinkTarget.kind === "openbot"}
+      remoteDesktopSessionActive={Boolean(activeRemoteDesktopSession())}
+      remoteDesktopVisible={remoteDesktopWorkspaceVisible()}
+      remoteDesktopEnabled={!platform.landingPreview && activeServerSupportsCapability("remote-desktop")}
+      prompt={view.prompt()}
+      promptUiBlock={view.promptUiBlock()}
+      approval={view.approval()}
+      usageLimitAsk={usageLimitAsk()?.ask}
+      browserTakeover={view.browserTakeover()}
+      activeTurnId={view.activeTurnId()}
+      skillsMarketplaceOpen={skillsMarketplaceOpen()}
+      globalOverlayOpen={appLinks.overlayOpen()}
+      settingsRequest={view.settingsRequest()}
+      messageFocusRequest={messageFocusRequest()}
+      onSelectAgent={selectAgent}
+      onUpdateAgent={updateAgent}
+      onSetAgentAvatar={setAgentAvatar}
+      onSendMessage={view.onSendMessage}
+      onMarkRead={view.onMarkRead}
+      onLoadOlder={view.onLoadOlder}
+      onTypingChange={() => {}}
+      onAnswerPrompt={view.onAnswerPrompt}
+      onRespondToApproval={view.onRespondToApproval}
+      wholeApproval={wholeApproval}
+      mediaApproval={{
+        ...view.mediaApproval,
+        setDefault: desktopMediaApprovalDefault(activeServerId),
+        hold: creditsHoldControls({
+          credits: windowPage.creditsMenu,
+          walletId: () =>
+            activeServer()?.kind === "local" ? (windowPage.creditsMenu().localServerId ?? null) : activeServerId(),
+          serverId: () => activeServer()?.id,
+          ...view.creditsHold,
+        }),
+      }}
+      onRespondToBrowserTakeover={view.onRespondToBrowserTakeover}
+      onCancelQueuedMessage={() => {}}
+      onSteerQueuedMessage={() => {}}
+      onUpdateQueuedMessage={() => Promise.resolve(false)}
+      onReorderQueue={() => {}}
+      onActivateBrowserTab={activateBrowserTab}
+      onCloseBrowserTab={closeBrowserTab}
+      onOpenRemoteDesktop={openRemoteDesktopWorkspace}
+      onStop={view.onStop}
+      onDeleteMessage={view.deleteMessageAction()}
+      canDeleteMessage={view.canDeleteMessage}
+      onOpenMcpSignIn={appLinks.openMcpSignIn()}
+      mcpSignedIn={appLinks.mcpSignedIn}
+      refreshMcpSignIns={appLinks.refreshMcpSignIns}
+    />
+  );
+}

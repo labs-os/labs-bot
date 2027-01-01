@@ -1,0 +1,313 @@
+import { type AgentProviderRef, isAgentProviderRef } from "./agent-providers";
+import { INPUT_LIMITS } from "./input-limits";
+import { type AttachmentSummary, isAttachmentSummary } from "./ipc-attachments";
+import { isBoundedString, isIdentifier } from "./ipc-bounded-values";
+import { isBoolean, isDynamicRecord, isNumber, isOneOf } from "./runtime-values";
+import type { QueueEditRequest } from "./team-protocol/queue-edit-v1";
+
+export const QUEUE_DELIVERY_STATUSES = [
+  "queued",
+  "starting",
+  "running",
+  "completed",
+  "failed",
+  "interrupted",
+  "cancelled",
+] as const;
+export type QueueDeliveryStatus = (typeof QUEUE_DELIVERY_STATUSES)[number];
+
+export const BUSY_MESSAGE_MODES = ["queue", "steer"] as const;
+export type BusyMessageMode = (typeof BUSY_MESSAGE_MODES)[number];
+export const DEFAULT_BUSY_MESSAGE_MODE: BusyMessageMode = "steer";
+
+export function isBusyMessageMode(value: unknown): value is BusyMessageMode {
+  return isOneOf(BUSY_MESSAGE_MODES, value);
+}
+
+export interface BusyMessageModePreference {
+  mode: BusyMessageMode;
+}
+
+export const QUEUE_STEER_FALLBACKS = ["provider-unsupported", "steer-failed"] as const;
+export type QueueSteerFallback = (typeof QUEUE_STEER_FALLBACKS)[number];
+
+export const QUEUE_REQUEST_OUTCOMES = ["failed", "interrupted", "cancelled"] as const;
+export type QueueRequestOutcome = (typeof QUEUE_REQUEST_OUTCOMES)[number];
+
+export interface QueueDelivery {
+  id: string;
+  messageId: string;
+  recipientAgentId: string;
+  sender:
+    | { kind: "user" }
+    | { kind: "agent"; agentId: string }
+    | { kind: "routine"; routineId: string; runId: string; routineName: string; scheduledFor: string };
+  text: string;
+  attachments: AttachmentSummary[];
+  replyToMessageId: string | null;
+  status: QueueDeliveryStatus;
+  position: number | null;
+  turnId: string | null;
+  error: string | null;
+  createdAt: string;
+  editing?: boolean;
+  expectsReply?: boolean;
+  steerFallback?: QueueSteerFallback;
+  requestOutcome?: QueueRequestOutcome;
+}
+
+export function isTeammateRequest(delivery: QueueDelivery): boolean {
+  return (
+    delivery.sender.kind === "agent" &&
+    delivery.sender.agentId !== delivery.recipientAgentId &&
+    delivery.expectsReply !== false &&
+    !delivery.replyToMessageId
+  );
+}
+
+export function isQueuedAgentReply(delivery: QueueDelivery): boolean {
+  return (
+    delivery.status === "queued" &&
+    delivery.sender.kind === "agent" &&
+    delivery.replyToMessageId !== null &&
+    delivery.expectsReply === false
+  );
+}
+
+export function queuedMessageRunsInNewThread(delivery: QueueDelivery): boolean {
+  return delivery.sender.kind === "user";
+}
+
+export function routineRunsTurn(
+  deliveries: readonly QueueDelivery[] | undefined,
+  turnId: string | null | undefined,
+): boolean {
+  return queueWaitCause(deliveries, turnId) === "routine";
+}
+
+export function isRunningAgentRequest({ sender, recipientAgentId, status, expectsReply }: QueueDelivery): boolean {
+  return (
+    sender.kind === "agent" &&
+    sender.agentId !== recipientAgentId &&
+    expectsReply !== false &&
+    (status === "starting" || status === "running")
+  );
+}
+
+export function isAgentReport({ sender, expectsReply }: QueueDelivery): boolean {
+  return sender.kind === "agent" && expectsReply === false;
+}
+
+export const QUEUE_WAIT_CAUSES = ["agent", "report", "routine"] as const;
+export type QueueWaitCause = (typeof QUEUE_WAIT_CAUSES)[number];
+
+export interface QueueWait {
+  cause: QueueWaitCause;
+  marksUserMessages: boolean;
+}
+
+export function queueWaitCause(
+  deliveries: readonly QueueDelivery[] | undefined,
+  activeTurnId: string | null | undefined,
+): QueueWaitCause | null {
+  if (!activeTurnId) return null;
+  return runningWaitCause((deliveries ?? []).filter((delivery) => delivery.turnId === activeTurnId));
+}
+
+export function runningWaitCause(deliveries: readonly QueueDelivery[]): QueueWaitCause | null {
+  const routineRuns = deliveries.some(
+    ({ sender, status }) => sender.kind === "routine" && (status === "starting" || status === "running"),
+  );
+  if (routineRuns) return "routine";
+  if (deliveries.some(isRunningAgentRequest)) return "agent";
+  const reportRuns = deliveries.some(
+    (delivery) => isAgentReport(delivery) && (delivery.status === "starting" || delivery.status === "running"),
+  );
+  return reportRuns ? "report" : null;
+}
+
+export function isQueueWait(value: unknown): value is QueueWait {
+  return isDynamicRecord(value) && isOneOf(QUEUE_WAIT_CAUSES, value.cause) && isBoolean(value.marksUserMessages);
+}
+
+export function isQueueDelivery(value: unknown): value is QueueDelivery {
+  return (
+    isDynamicRecord(value) &&
+    isIdentifier(value.id) &&
+    isIdentifier(value.messageId) &&
+    isIdentifier(value.recipientAgentId) &&
+    isQueueSender(value.sender) &&
+    isBoundedString(value.text, INPUT_LIMITS.messageText) &&
+    Array.isArray(value.attachments) &&
+    value.attachments.length <= INPUT_LIMITS.messageAttachments &&
+    value.attachments.every(isAttachmentSummary) &&
+    (value.replyToMessageId === null || isIdentifier(value.replyToMessageId)) &&
+    isOneOf(QUEUE_DELIVERY_STATUSES, value.status) &&
+    (value.position === null ||
+      (isNumber(value.position) && Number.isInteger(value.position) && value.position >= 1)) &&
+    (value.turnId === null || isIdentifier(value.turnId)) &&
+    (value.error === null || isBoundedString(value.error, INPUT_LIMITS.messageText)) &&
+    isBoundedString(value.createdAt, 160) &&
+    (value.editing === undefined || isBoolean(value.editing)) &&
+    (value.expectsReply === undefined || isBoolean(value.expectsReply)) &&
+    (value.steerFallback === undefined || isOneOf(QUEUE_STEER_FALLBACKS, value.steerFallback)) &&
+    (value.requestOutcome === undefined || isOneOf(QUEUE_REQUEST_OUTCOMES, value.requestOutcome))
+  );
+}
+
+function isQueueSender(value: unknown): value is QueueDelivery["sender"] {
+  if (!isDynamicRecord(value)) return false;
+  if (value.kind === "user") return true;
+  if (value.kind === "agent") return isIdentifier(value.agentId);
+  return (
+    value.kind === "routine" &&
+    isIdentifier(value.routineId) &&
+    isIdentifier(value.runId) &&
+    isBoundedString(value.routineName, INPUT_LIMITS.routineName) &&
+    isBoundedString(value.scheduledFor, 160)
+  );
+}
+
+export const QUEUE_WORK_HOLDS = ["server-busy", "turn-limit", "agent-busy", "one-turn"] as const;
+export type QueueWorkHold = (typeof QUEUE_WORK_HOLDS)[number];
+
+export const QUEUE_HOLD_REASONS = ["channel-task", "provider-restart", "sign-in", ...QUEUE_WORK_HOLDS] as const;
+
+export type QueueHold =
+  | {
+      reason: "channel-task";
+      channelId: string;
+      channelName: string;
+      agentId: string;
+    }
+  | { reason: "provider-restart"; provider: AgentProviderRef }
+  | { reason: "sign-in"; provider: AgentProviderRef }
+  | { reason: QueueWorkHold };
+
+export function isQueueWorkHold(value: unknown): value is QueueWorkHold {
+  return isOneOf(QUEUE_WORK_HOLDS, value);
+}
+
+export function isQueueHold(value: unknown): value is QueueHold {
+  if (!isDynamicRecord(value) || !isOneOf(QUEUE_HOLD_REASONS, value.reason)) return false;
+  if (isQueueWorkHold(value.reason)) return true;
+  if (value.reason !== "channel-task") return isAgentProviderRef(value.provider);
+  return (
+    isIdentifier(value.channelId) &&
+    isBoundedString(value.channelName, INPUT_LIMITS.agentTitle) &&
+    isIdentifier(value.agentId)
+  );
+}
+
+export function queueHoldWorker(hold: QueueHold | null | undefined): string | null {
+  return hold?.reason === "channel-task" ? hold.agentId : null;
+}
+
+export const QUEUE_CHANNEL_REQUEST_STATES = ["asked", "working"] as const;
+
+export interface QueueChannelRequest {
+  id: string;
+  channelId: string;
+  channelName: string;
+  taskId: string | null;
+  agentIds: string[];
+  state: (typeof QUEUE_CHANNEL_REQUEST_STATES)[number];
+}
+
+export interface QueueSnapshot {
+  agentId: string;
+  deliveries: QueueDelivery[];
+  hold?: QueueHold | null;
+  welcome?: true;
+  channelRequests?: QueueChannelRequest[];
+}
+
+export function isQueueChannelRequest(value: unknown): value is QueueChannelRequest {
+  return (
+    isDynamicRecord(value) &&
+    isIdentifier(value.id) &&
+    isIdentifier(value.channelId) &&
+    isBoundedString(value.channelName, INPUT_LIMITS.agentTitle) &&
+    (value.taskId === null || isIdentifier(value.taskId)) &&
+    Array.isArray(value.agentIds) &&
+    value.agentIds.every(isIdentifier) &&
+    isOneOf(QUEUE_CHANNEL_REQUEST_STATES, value.state)
+  );
+}
+
+export function isQueueSnapshot(value: unknown): value is QueueSnapshot {
+  return (
+    isDynamicRecord(value) &&
+    isIdentifier(value.agentId) &&
+    Array.isArray(value.deliveries) &&
+    value.deliveries.every(isQueueDelivery) &&
+    (value.hold === undefined || value.hold === null || isQueueHold(value.hold)) &&
+    (value.welcome === undefined || value.welcome === true) &&
+    (value.channelRequests === undefined ||
+      (Array.isArray(value.channelRequests) && value.channelRequests.every(isQueueChannelRequest)))
+  );
+}
+
+export interface QueuedMessageReceipt {
+  messageId: string;
+  deliveries: Array<{
+    id: string;
+    recipientAgentId: string;
+    status: QueueDeliveryStatus;
+    position: number | null;
+  }>;
+}
+
+export function isQueuedMessageReceipt(value: unknown): value is QueuedMessageReceipt {
+  return (
+    isDynamicRecord(value) &&
+    isIdentifier(value.messageId) &&
+    Array.isArray(value.deliveries) &&
+    value.deliveries.every(
+      (delivery) =>
+        isDynamicRecord(delivery) &&
+        isIdentifier(delivery.id) &&
+        isIdentifier(delivery.recipientAgentId) &&
+        isOneOf(QUEUE_DELIVERY_STATUSES, delivery.status) &&
+        (delivery.position === null ||
+          (isNumber(delivery.position) && Number.isInteger(delivery.position) && delivery.position >= 1)),
+    )
+  );
+}
+
+export interface CancelQueuedMessageInput {
+  agentId: string;
+  deliveryId: string;
+}
+
+export interface AcknowledgeFailedTurnInput {
+  agentId: string;
+  turnId: string;
+}
+
+export interface SteerQueuedMessageInput {
+  agentId: string;
+  deliveryId: string;
+  expectedTurnId: string;
+}
+
+export interface UpdateQueuedMessageInput {
+  agentId: string;
+  deliveryId: string;
+  text: string;
+  keepAttachmentIds: string[];
+  attachmentDraftIds: string[];
+}
+
+export interface ReorderQueueInput {
+  agentId: string;
+  deliveryIds: string[];
+  taskId?: string;
+}
+
+export interface InterruptTurnInput {
+  agentId: string;
+  turnId: string;
+}
+
+export type EditQueuedMessageInput = QueueEditRequest & { agentId: string };

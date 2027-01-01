@@ -1,0 +1,86 @@
+import { type AgentModelChoice, sameAgentModelChoice } from "@openbot/contracts/ipc";
+import { guardedDecoder } from "@openbot/contracts/ipc-decoding";
+import { AGENT_BACKUP_HOLD_CAPABILITY } from "@openbot/contracts/team-protocol/agent-backup-hold-v1";
+import { AGENT_POOL_ROOM_CAPABILITY } from "@openbot/contracts/team-protocol/agent-pool-room-v1";
+import {
+  AGENT_USAGE_LIMIT_CAPABILITY,
+  AGENT_USAGE_LIMIT_ROUTES,
+  type AgentUsageLimits,
+  isAgentUsageLimits,
+} from "@openbot/contracts/team-protocol/agent-usage-limit-v1";
+import type { TeamApiRequest } from "@openbot/team-client/team-api-requests";
+import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import type { WebWorkspace } from "./web-client-context";
+
+const decodeUsageLimits = guardedDecoder(isAgentUsageLimits, "agent usage limit response");
+
+const NONE: AgentUsageLimits = { usageLimits: [], usageLimitedModels: [], failedModels: [] };
+
+export function createWebUsageLimits(options: {
+  workspace: Pick<WebWorkspace, "state" | "onHostEvent">;
+  hostId: string;
+  request: () => TeamApiRequest;
+}) {
+  const { workspace, hostId } = options;
+  const [limits, setLimits] = createSignal<AgentUsageLimits>(NONE);
+  const [waited, setWaited] = createSignal<Record<string, number | null>>({});
+  let reading = false;
+  let stale = false;
+  let disposed = false;
+  const read = async (): Promise<void> => {
+    if (reading) {
+      stale = true;
+      return;
+    }
+    reading = true;
+    try {
+      do {
+        stale = false;
+        const next = workspace.state.capabilities.includes(AGENT_USAGE_LIMIT_CAPABILITY)
+          ? await options.request()("POST", AGENT_USAGE_LIMIT_ROUTES.list, decodeUsageLimits, {})
+          : NONE;
+        if (disposed) break;
+        setLimits(next);
+        const held = new Set(next.usageLimits.map((limit) => limit.agentId));
+        setWaited((current) => Object.fromEntries(Object.entries(current).filter(([agentId]) => held.has(agentId))));
+      } while (stale && !disposed);
+    } finally {
+      reading = false;
+    }
+  };
+  const refresh = () => void read().catch(() => undefined);
+  onCleanup(() => {
+    disposed = true;
+  });
+  onCleanup(
+    workspace.onHostEvent((event) => {
+      if (workspace.state.host?.hostId !== hostId) return;
+      if (event.type === "runtime-snapshot") refresh();
+    }),
+  );
+  const offered = createMemo(() =>
+    [AGENT_USAGE_LIMIT_CAPABILITY, AGENT_POOL_ROOM_CAPABILITY, AGENT_BACKUP_HOLD_CAPABILITY]
+      .map((capability) => workspace.state.capabilities.includes(capability))
+      .join(),
+  );
+  createEffect(offered, () => {
+    refresh();
+  });
+  return {
+    usageLimits: () => Object.fromEntries(limits().usageLimits.map((limit) => [limit.agentId, limit.resetsAt])),
+    usageLimited: (choice: AgentModelChoice) =>
+      limits().usageLimitedModels.some((limited) => sameAgentModelChoice(limited, choice)),
+    providerFailed: (choice: AgentModelChoice, agentId: string | null) =>
+      limits().failedModels.some((failed) => sameAgentModelChoice(failed, choice)) ||
+      (limits().agentFailedModels ?? []).some(
+        (failed) => failed.agentId === agentId && sameAgentModelChoice(failed, choice),
+      ),
+    heldModels: limits,
+    poolHasRoom: (agentId: string) => (limits().agentsWithPoolRoom ?? []).includes(agentId),
+    startsOnBackup: (agentId: string) => (limits().agentsWaitingForBackup ?? []).includes(agentId),
+    waited,
+    wait: (agentId: string, resetsAt: number | null) => setWaited((current) => ({ ...current, [agentId]: resetsAt })),
+    askAgain: (agentId: string) =>
+      setWaited((current) => Object.fromEntries(Object.entries(current).filter(([id]) => id !== agentId))),
+  };
+}

@@ -1,0 +1,65 @@
+import type { TranslatedLocale } from "@openbot/i18n";
+import { resolveLocale } from "@openbot/i18n";
+import { LanguageWheel } from "@openbot/ui/features/account/LanguageWheel";
+import { createSignal, untrack } from "solid-js";
+import { fn } from "storybook/test";
+import type { Meta, StoryObj } from "storybook-solidjs-vite";
+import { SignInScene } from "../src/features/onboarding/SignInScene";
+import { StaticI18nProvider } from "../src/i18n-context";
+
+interface WheelArgs {
+  systemLocale: string;
+  onContinue: () => void;
+}
+
+function LiveWheel(props: WheelArgs) {
+  const [language, setLanguage] = createSignal<TranslatedLocale>(
+    untrack(() => resolveLocale("system", props.systemLocale)),
+  );
+  return (
+    <StaticI18nProvider locale={language()}>
+      <LanguageWheel
+        scene={() => <SignInScene />}
+        systemLocale={props.systemLocale}
+        language={language()}
+        onChange={setLanguage}
+        onContinue={props.onContinue}
+      />
+    </StaticI18nProvider>
+  );
+}
+
+const meta = {
+  title: "Auth/LanguageWheel",
+  component: LiveWheel,
+  args: { systemLocale: "en-US", onContinue: fn() },
+  argTypes: {
+    systemLocale: {
+      control: "select",
+      options: [
+        "en-US",
+        "en-GB",
+        "de-DE",
+        "es-ES",
+        "es-MX",
+        "fr-FR",
+        "fr-CA",
+        "ja-JP",
+        "pl-PL",
+        "pt-BR",
+        "ru-RU",
+        "tr-TR",
+      ],
+    },
+  },
+  parameters: { layout: "fullscreen" },
+} satisfies Meta<typeof LiveWheel>;
+
+export default meta;
+type Story = StoryObj<typeof meta>;
+
+export const English: Story = {};
+
+export const PolishComputer: Story = { args: { systemLocale: "pl-PL" } };
+
+export const MexicanComputer: Story = { args: { systemLocale: "es-MX" } };

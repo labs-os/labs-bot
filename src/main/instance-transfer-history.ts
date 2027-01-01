@@ -1,0 +1,606 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, rm } from "node:fs/promises";
+import { join } from "node:path";
+import {
+  AGENT_IMPORT_LIMITS,
+  type AttachmentSummary,
+  type Channel,
+  type ChannelMessage,
+  type ConversationMessage,
+  fitAgentTaskTitle,
+  isAgentBackupModelChoice,
+  isChannelMessage,
+  isConversationMessage,
+  type ThreadModelChoice,
+} from "@openbot/contracts/ipc";
+import { isDynamicRecord } from "@openbot/contracts/runtime-values";
+import { sourceText } from "@openbot/i18n/source";
+import { Effect, Result } from "effect";
+import type {
+  AgentHistoryTransferFailed,
+  HistoryFile,
+  HistoryThread,
+  ImportHistoryThreadInput,
+} from "../backend/agent-history-transfer";
+import { messageFiles, withRoutineCopies } from "../backend/agent-history-transfer";
+import type { MailboxStore } from "../backend/mailbox-store";
+import { type ArchiveFile, extractEntryEffect, readEntriesEffect, withArchive } from "./agent-archive";
+import { type ArchiveOperationError, archiveCall, archiveFailure } from "./archive-effects";
+import { type TransferZipEntry, transferFileLabel } from "./transfer-zip-writer";
+
+const PART_MESSAGES = 200;
+const PART_MAX_BYTES = 64 * 1024 * 1024;
+const TITLE_SOURCES = ["auto", "agent", "user"] as const;
+const ORIGINS = ["user", "agent"] as const;
+
+export interface TransferHistoryAgents {
+  readTransferHistory(agentId: string): HistoryThread[];
+  resolveTransferFile(
+    attachmentId: string,
+  ): Effect.Effect<{ path: string; mimeType: string; name: string } | null, AgentHistoryTransferFailed>;
+  importTransferHistory(
+    input: ImportHistoryThreadInput,
+    readerId: string,
+  ): Effect.Effect<{ modelKept: boolean }, AgentHistoryTransferFailed>;
+}
+
+interface IndexThread {
+  main: boolean;
+  title: string;
+  titleSource: HistoryThread["titleSource"];
+  origin: HistoryThread["origin"];
+  archived: boolean;
+  listed: boolean;
+  routineKey: string | null;
+  parts: string[];
+  preview?: string;
+  model?: ThreadModelChoice;
+}
+
+interface IndexFile {
+  id: string;
+  path: string;
+  name: string;
+  mimeType: string;
+}
+
+export const exportHistory = Effect.fn("InstanceTransfer.exportHistory")(function* (
+  agents: TransferHistoryAgents,
+  agentId: string,
+  owner: string,
+  prefix: string,
+  agentKeys: ReadonlyMap<string, string>,
+  entries: TransferZipEntry[],
+  warnings: string[],
+): Effect.fn.Return<{ index: string | null; bytes: number }, ArchiveOperationError> {
+  const threads = agents.readTransferHistory(agentId);
+  if (threads.length === 0) return { index: null, bytes: 0 };
+  const folder = `${prefix}history`;
+  const files: IndexFile[] = [];
+  const fileIds = new Set<string>();
+  const indexThreads: IndexThread[] = [];
+  let bytes = 0;
+  for (const [threadIndex, thread] of threads.entries()) {
+    const messages = thread.messages.map((message) => exportedMessage(message, agentKeys));
+    bytes += yield* addMessageFiles(
+      (id) => agents.resolveTransferFile(id),
+      messages,
+      `${folder}/files/`,
+      owner,
+      files,
+      fileIds,
+      entries,
+    );
+    const written = messageParts(messages, `${folder}/chat-${threadIndex + 1}-`, entries);
+    bytes += written.bytes;
+    if (written.leftOut)
+      warnings.push(sourceText("error.import.transferMessagesTooLarge", { name: chatName(owner, thread) }));
+    indexThreads.push({
+      main: thread.main,
+      title: thread.title,
+      titleSource: thread.titleSource,
+      origin: thread.origin,
+      archived: thread.archived,
+      listed: thread.listed,
+      routineKey: thread.routineId,
+      parts: written.parts,
+      ...(thread.preview ? { preview: thread.preview } : {}),
+      ...(thread.model ? { model: withoutAccount(thread.model) } : {}),
+    });
+  }
+  const index = `${folder}/index.json`;
+  const data = new TextEncoder().encode(JSON.stringify({ threads: indexThreads, files }));
+  entries.push({ name: index, read: () => Promise.resolve(data) });
+  return { index, bytes: bytes + data.byteLength };
+});
+
+function withoutAccount({ provider, model, reasoningEffort }: ThreadModelChoice): ThreadModelChoice {
+  return { provider, model, ...(reasoningEffort ? { reasoningEffort } : {}) };
+}
+
+function exportedMessage(message: ConversationMessage, agentKeys: ReadonlyMap<string, string>): ConversationMessage {
+  const { delivery: _delivery, reaction: _reaction, reactions: _reactions, senderAgentId, ...rest } = message;
+  const sender = senderAgentId ? agentKeys.get(senderAgentId) : undefined;
+  return { ...rest, ...(sender ? { senderAgentId: sender } : {}) };
+}
+
+export const importHistory = Effect.fn("InstanceTransfer.importHistory")(function* (
+  archive: ArchiveFile,
+  agents: TransferHistoryAgents,
+  input: {
+    index: string;
+    agentId: string;
+    agentName: string;
+    prefix: string;
+    agentIds: ReadonlyMap<string, string>;
+    routineIds: ReadonlyMap<string, string>;
+    runIds: ReadonlyMap<string, string>;
+    scratch: string;
+    readerId: string;
+  },
+  warnings: string[],
+) {
+  const index = yield* readIndex(archive, input.index, input.prefix);
+  if (!index) {
+    warnings.unshift(sourceText("error.import.transferHistorySkipped", { name: input.agentName }));
+    return;
+  }
+  const directory = join(input.scratch, randomUUID());
+  yield* Effect.acquireUseRelease(
+    archiveCall(() => mkdir(directory, { recursive: true, mode: 0o700 })),
+    () =>
+      Effect.gen(function* () {
+        const files = yield* extractMessageFiles(archive, index.files, directory);
+        const keepAvailableFiles = availableMessageFiles(files, input.agentName, warnings);
+        let failed = 0;
+        for (const thread of index.threads) {
+          const result = yield* Effect.result(
+            Effect.gen(function* () {
+              const messages: ConversationMessage[] = [];
+              let complete = true;
+              for (const name of thread.parts) {
+                const part = yield* readPart(archive, name, isConversationMessage);
+                if (!part.complete) complete = false;
+                messages.push(...part.messages.map(keepAvailableFiles));
+              }
+              if (messages.length === 0) {
+                if (complete) return;
+                return yield* archiveFailure(new Error(sourceText("error.import.entryDamaged")));
+              }
+              const { modelKept } = yield* agents
+                .importTransferHistory(
+                  {
+                    agentId: input.agentId,
+                    thread: { ...thread, routineId: thread.routineKey, messages },
+                    files,
+                    agentIds: input.agentIds,
+                    routineIds: input.routineIds,
+                    runIds: input.runIds,
+                  },
+                  input.readerId,
+                )
+                .pipe(Effect.mapError((failure) => archiveFailure(failure.cause)));
+              if (!complete) warnings.unshift(messagesMissing(chatName(input.agentName, thread)));
+              if (thread.model && !modelKept)
+                warnings.push(
+                  sourceText("error.import.transferThreadModelMissing", {
+                    name: input.agentName,
+                    thread: thread.title,
+                    model: thread.model.model,
+                  }),
+                );
+            }),
+          );
+          if (Result.isFailure(result)) failed += 1;
+        }
+        if (failed > 0)
+          warnings.unshift(sourceText("error.import.transferChatsSkipped", { name: input.agentName, count: failed }));
+      }),
+    () => archiveCall(() => rm(directory, { recursive: true, force: true })).pipe(Effect.ignore),
+  );
+});
+
+export const missingHistory = Effect.fn("InstanceTransfer.missingHistory")(function* (
+  archive: ArchiveFile,
+  agents: readonly { name: string; index: string | undefined; prefix: string }[],
+  channels: readonly { name: string; messages?: readonly string[] | undefined }[],
+): Effect.fn.Return<string[]> {
+  const warnings: string[] = [];
+  const isMissing = (part: string) => (archive.entries.get(part)?.size ?? Number.POSITIVE_INFINITY) > PART_MAX_BYTES;
+  for (const { name, index: path, prefix } of agents) {
+    if (!path) continue;
+    const index = yield* readIndex(archive, path, prefix);
+    if (!index) {
+      warnings.push(sourceText("error.import.transferHistorySkipped", { name }));
+      continue;
+    }
+    const damaged = index.threads.filter((thread) => thread.parts.some(isMissing));
+    const lost = damaged.filter((thread) => thread.parts.every(isMissing));
+    for (const thread of damaged) if (!lost.includes(thread)) warnings.push(messagesMissing(chatName(name, thread)));
+    if (lost.length > 0) warnings.push(sourceText("error.import.transferChatsSkipped", { name, count: lost.length }));
+  }
+  for (const { name, messages = [] } of channels)
+    if (messages.some(isMissing)) warnings.push(channelLoss(name, messages.every(isMissing)));
+  return warnings;
+});
+
+function messagesMissing(name: string): string {
+  return sourceText("error.import.transferMessagesMissing", { name });
+}
+
+function channelLoss(name: string, all: boolean): string {
+  return all ? sourceText("error.import.transferHistorySkipped", { name }) : messagesMissing(name);
+}
+
+function chatName(agentName: string, thread: { main: boolean; title: string }): string {
+  return thread.main ? agentName : `${agentName} (${thread.title})`;
+}
+
+const addMessageFiles = Effect.fn("InstanceTransfer.addMessageFiles")(function* (
+  resolveFile: TransferHistoryAgents["resolveTransferFile"],
+  messages: readonly ConversationMessage[],
+  folder: string,
+  owner: string,
+  files: IndexFile[],
+  fileIds: Set<string>,
+  entries: TransferZipEntry[],
+): Effect.fn.Return<number> {
+  let bytes = 0;
+  for (const attachment of messages.flatMap(messageFiles)) {
+    if (fileIds.has(attachment.id)) continue;
+    fileIds.add(attachment.id);
+    const file = yield* resolveFile(attachment.id).pipe(Effect.orElseSucceed(() => null));
+    if (!file) continue;
+    const path = `${folder}${files.length + 1}`;
+    files.push({ id: attachment.id, path, name: file.name, mimeType: file.mimeType });
+    bytes += attachment.size;
+    entries.push({ name: path, path: file.path, describe: () => transferFileLabel(owner, file.name) });
+  }
+  return bytes;
+});
+
+const extractMessageFiles = Effect.fn("InstanceTransfer.extractMessageFiles")(function* (
+  archive: ArchiveFile,
+  files: readonly IndexFile[],
+  directory: string,
+): Effect.fn.Return<Map<string, HistoryFile>, ArchiveOperationError> {
+  const extracted = new Map<string, HistoryFile>();
+  yield* withArchive(archive.path, (handle) =>
+    Effect.gen(function* () {
+      for (const [number, file] of files.entries()) {
+        const entry = archive.entries.get(file.path);
+        if (!entry) continue;
+        const target = join(directory, String(number + 1));
+        const written = yield* Effect.result(extractEntryEffect(handle, entry, target, 0o600));
+        if (Result.isSuccess(written))
+          extracted.set(file.id, { path: target, name: file.name, mimeType: file.mimeType });
+      }
+    }),
+  );
+  return extracted;
+});
+
+function availableMessageFiles(files: ReadonlyMap<string, HistoryFile>, name: string, warnings: string[]) {
+  const missing = new Set<string>();
+  const available = (file: AttachmentSummary) => {
+    if (files.has(file.id)) return true;
+    if (!missing.has(file.id) && warnings.length < AGENT_IMPORT_LIMITS.warnings) {
+      missing.add(file.id);
+      warnings.push(
+        sourceText("error.import.fileSkipped", {
+          name,
+          file: file.name,
+          reason: sourceText("error.attachment.unavailable"),
+        }),
+      );
+    }
+    return false;
+  };
+  return (message: ConversationMessage): ConversationMessage => {
+    if (!message.attachments && !message.voiceRecording) return message;
+    const { attachments, voiceRecording, ...rest } = message;
+    const kept = attachments?.filter(available);
+    return {
+      ...rest,
+      ...(kept?.length ? { attachments: kept } : {}),
+      ...(voiceRecording && available(voiceRecording) ? { voiceRecording } : {}),
+    };
+  };
+}
+
+const readFile = Effect.fn("InstanceTransfer.readFile")(function* (
+  archive: ArchiveFile,
+  name: string,
+): Effect.fn.Return<Uint8Array | undefined> {
+  const files = yield* readEntriesEffect(archive, [name], PART_MAX_BYTES).pipe(Effect.orElseSucceed(() => null));
+  return files?.[name];
+});
+
+const readIndex = Effect.fn("InstanceTransfer.readIndex")(function* (
+  archive: ArchiveFile,
+  path: string,
+  prefix: string,
+): Effect.fn.Return<{ threads: IndexThread[]; files: IndexFile[] } | null> {
+  return parsed(yield* readFile(archive, path), (value) => decodeIndexValue(value, `${prefix}history/`), null);
+});
+
+const readPart = Effect.fn("InstanceTransfer.readPart")(function* <T>(
+  archive: ArchiveFile,
+  name: string,
+  isMessage: (value: unknown) => value is T,
+): Effect.fn.Return<{ messages: T[]; complete: boolean }> {
+  const values = parsed(yield* readFile(archive, name), (value) => (Array.isArray(value) ? value : null), null);
+  const messages = values?.filter(isMessage) ?? [];
+  return { messages, complete: values?.length === messages.length };
+});
+
+function isInFolder(path: unknown, folder: string): path is string {
+  return typeof path === "string" && path.startsWith(folder) && !path.includes("..");
+}
+
+export function decodeFiles(value: unknown, folder: string): IndexFile[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item): IndexFile[] =>
+    isDynamicRecord(item) &&
+    typeof item.id === "string" &&
+    isInFolder(item.path, folder) &&
+    typeof item.name === "string" &&
+    typeof item.mimeType === "string"
+      ? [{ id: item.id, path: item.path, name: item.name.slice(0, 255), mimeType: item.mimeType.slice(0, 255) }]
+      : [],
+  );
+}
+
+function decodeIndexValue(value: unknown, folder: string): { threads: IndexThread[]; files: IndexFile[] } | null {
+  if (!isDynamicRecord(value) || !Array.isArray(value.threads) || !Array.isArray(value.files)) return null;
+  const threads = value.threads.flatMap((item): IndexThread[] => {
+    if (!isDynamicRecord(item) || !Array.isArray(item.parts) || !item.parts.every((path) => isInFolder(path, folder)))
+      return [];
+    const titleSource = TITLE_SOURCES.find((known) => known === item.titleSource) ?? "agent";
+    const origin = ORIGINS.find((known) => known === item.origin) ?? "user";
+    return [
+      {
+        main: item.main === true,
+        title:
+          typeof item.title === "string" && item.title.trim()
+            ? fitAgentTaskTitle(item.title)
+            : sourceText("status.agent.importedChatTitle"),
+        titleSource,
+        origin,
+        archived: item.archived === true,
+        listed: typeof item.listed === "boolean" ? item.listed : item.archived !== true,
+        routineKey: typeof item.routineKey === "string" ? item.routineKey : null,
+        parts: item.parts,
+        ...(item.main === true && typeof item.preview === "string" ? { preview: item.preview } : {}),
+        ...(isAgentBackupModelChoice(item.model) ? { model: withoutAccount(item.model) } : {}),
+      },
+    ];
+  });
+  const files = decodeFiles(value.files, folder);
+  const main = threads.findIndex((thread) => thread.main);
+  return { threads: threads.filter((thread, number) => !thread.main || number === main), files };
+}
+
+function parsed<T>(bytes: Uint8Array | undefined, decode: (value: unknown) => T, fallback: T): T {
+  if (!bytes) return fallback;
+  try {
+    return decode(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
+  } catch {
+    return fallback;
+  }
+}
+
+export interface TransferChannelHistory {
+  store: {
+    get(channelId: string): Channel;
+    messages(channelId: string, before?: number, limit?: number): ChannelMessage[];
+    update(channel: Channel, changes: { messages: ChannelMessage[] }, operationId?: string): Channel;
+    context(channelId: string, agentId: string): { threadId: string };
+  };
+  mailbox: Pick<
+    MailboxStore,
+    "stageGenerated" | "persistGeneratedAttachmentsWith" | "discardStagedGeneratedAttachments"
+  >;
+}
+
+interface ImportChannelInput {
+  channelId: string;
+  channelName: string;
+  warnings: string[];
+  parts: readonly string[];
+  files: readonly IndexFile[];
+  prefix: string;
+  agentIds: ReadonlyMap<string, string>;
+  routineIds: ReadonlyMap<string, string>;
+  runIds: ReadonlyMap<string, string>;
+  exporter: string | null;
+  actor: { id: string; name: string };
+  fileOwner: string | null;
+  scratch: string;
+}
+
+export const exportChannelMessages = Effect.fn("InstanceTransfer.exportChannelMessages")(function* (
+  channels: TransferChannelHistory,
+  resolveFile: TransferHistoryAgents["resolveTransferFile"],
+  channelId: string,
+  owner: string,
+  prefix: string,
+  agentKeys: ReadonlyMap<string, string>,
+  entries: TransferZipEntry[],
+  warnings: string[],
+): Effect.fn.Return<{ parts: string[]; files: IndexFile[]; bytes: number }> {
+  const messages = channels.store.messages(channelId).flatMap((entry): ChannelMessage[] => {
+    if (entry.author.kind === "agent") {
+      const key = agentKeys.get(entry.author.id);
+      if (!key) return [];
+      entry = { ...entry, author: { ...entry.author, id: key } };
+    }
+    return [{ ...entry, taskId: null, message: exportedMessage(entry.message, agentKeys) }];
+  });
+  const files: IndexFile[] = [];
+  const fileIds = new Set<string>();
+  let bytes = 0;
+  bytes += yield* addMessageFiles(
+    resolveFile,
+    messages.map((entry) => entry.message),
+    `${prefix}files/`,
+    owner,
+    files,
+    fileIds,
+    entries,
+  );
+  const written = messageParts(messages, `${prefix}messages-`, entries);
+  if (written.leftOut) warnings.push(sourceText("error.import.transferMessagesTooLarge", { name: owner }));
+  return { parts: written.parts, files, bytes: bytes + written.bytes };
+});
+
+function messageParts(
+  messages: readonly unknown[],
+  prefix: string,
+  entries: TransferZipEntry[],
+): { parts: string[]; bytes: number; leftOut: boolean } {
+  const groups: { messages: unknown[]; bytes: number }[] = [];
+  let leftOut = false;
+  for (const message of messages) {
+    const bytes = Buffer.byteLength(JSON.stringify(message)) + 1;
+    if (bytes + 1 > PART_MAX_BYTES) {
+      leftOut = true;
+      continue;
+    }
+    const group = groups.at(-1);
+    if (group && group.messages.length < PART_MESSAGES && group.bytes + bytes <= PART_MAX_BYTES) {
+      group.messages.push(message);
+      group.bytes += bytes;
+    } else groups.push({ messages: [message], bytes: bytes + 1 });
+  }
+  const parts = groups.map((group, number) => {
+    const name = `${prefix}${number + 1}.json`;
+    entries.push({ name, read: () => Promise.resolve(new TextEncoder().encode(JSON.stringify(group.messages))) });
+    return name;
+  });
+  return { parts, bytes: groups.reduce((total, group) => total + group.bytes, 0), leftOut };
+}
+
+export const importChannelMessages = Effect.fn("InstanceTransfer.importChannelMessages")(function* (
+  archive: ArchiveFile,
+  channels: TransferChannelHistory,
+  input: ImportChannelInput,
+): Effect.fn.Return<void, ArchiveOperationError> {
+  const directory = join(input.scratch, randomUUID());
+  yield* Effect.acquireUseRelease(
+    archiveCall(() => mkdir(directory, { recursive: true, mode: 0o700 })),
+    () => importChannelParts(archive, channels, input, directory),
+    () => archiveCall(() => rm(directory, { recursive: true, force: true })).pipe(Effect.ignore),
+  );
+});
+
+const importChannelParts = Effect.fn("InstanceTransfer.importChannelParts")(function* (
+  archive: ArchiveFile,
+  channels: TransferChannelHistory,
+  input: ImportChannelInput,
+  directory: string,
+): Effect.fn.Return<void, ArchiveOperationError> {
+  const files = yield* extractMessageFiles(
+    archive,
+    input.files.filter((file) => file.path.startsWith(input.prefix)),
+    directory,
+  );
+  const keepAvailableFiles = availableMessageFiles(files, input.channelName, input.warnings);
+  const threads = new Map<string, string>();
+  const threadOf = (agentId: string) => {
+    let threadId = threads.get(agentId);
+    if (!threadId) {
+      threadId = channels.store.context(input.channelId, agentId).threadId;
+      threads.set(agentId, threadId);
+    }
+    return threadId;
+  };
+  const ids = new Map<string, string>();
+  let complete = true;
+  let empty = true;
+  for (const name of input.parts) {
+    if (!name.startsWith(input.prefix) || name.includes("..")) continue;
+    const part = yield* readPart(archive, name, isChannelMessage);
+    if (!part.complete) complete = false;
+    if (part.messages.length > 0) empty = false;
+    const batch = part.messages.flatMap((entry): ChannelMessage[] => {
+      let author = entry.author;
+      if (author.kind === "agent") {
+        const agentId = input.agentIds.get(author.id);
+        if (!agentId) return [];
+        author = { ...author, id: agentId };
+      } else if (author.kind === "member" && author.id === input.exporter) author = { kind: "member", ...input.actor };
+      const id = randomUUID();
+      ids.set(entry.id, id);
+      const {
+        delivery: _delivery,
+        reaction: _reaction,
+        reactions: _reactions,
+        exchange: _exchange,
+        ...message
+      } = keepAvailableFiles(entry.message);
+      const senderAgentId = message.senderAgentId ? input.agentIds.get(message.senderAgentId) : undefined;
+      const replyTo = message.replyToMessageId ? ids.get(message.replyToMessageId) : undefined;
+      const {
+        senderAgentId: _sender,
+        replyToMessageId: _reply,
+        ...rest
+      } = withRoutineCopies(message, input.routineIds, input.runIds);
+      return [
+        {
+          id,
+          channelId: input.channelId,
+          sequence: 0,
+          author,
+          taskId: null,
+          superseded: entry.superseded,
+          message: {
+            ...rest,
+            id,
+            status: rest.status === "streaming" ? "interrupted" : rest.status,
+            ...(senderAgentId ? { senderAgentId } : {}),
+            ...(replyTo ? { replyToMessageId: replyTo } : {}),
+          },
+        },
+      ];
+    });
+    if (batch.length === 0) continue;
+    const staged: string[] = [];
+    yield* Effect.gen(function* () {
+      const copies = new Map<string, AttachmentSummary>();
+      for (const entry of batch) {
+        const owner = entry.author.kind === "agent" ? entry.author.id : input.fileOwner;
+        if (!owner) continue;
+        for (const attachment of messageFiles(entry.message)) {
+          const file = files.get(attachment.id);
+          if (!file || copies.has(attachment.id)) continue;
+          const copy = yield* channels.mailbox
+            .stageGenerated({ ...file, sourcePath: file.path, ownerAgentId: owner, ownerThreadId: threadOf(owner) })
+            .pipe(Effect.mapError((failure) => archiveFailure(failure.cause)));
+          staged.push(copy.id);
+          copies.set(attachment.id, copy);
+        }
+      }
+      const written = batch.map((entry) => ({ ...entry, message: withMessageFiles(entry.message, copies) }));
+      yield* archiveCall(async () => {
+        channels.mailbox.persistGeneratedAttachmentsWith(staged, "attachment.history-imported", () =>
+          channels.store.update(channels.store.get(input.channelId), { messages: written }),
+        );
+      });
+    }).pipe(Effect.onError(() => channels.mailbox.discardStagedGeneratedAttachments(staged).pipe(Effect.ignore)));
+  }
+  if (!complete) input.warnings.unshift(channelLoss(input.channelName, empty));
+});
+
+function withMessageFiles(
+  message: ConversationMessage,
+  copies: ReadonlyMap<string, AttachmentSummary>,
+): ConversationMessage {
+  if (copies.size === 0) return message;
+  const file = (attachment: AttachmentSummary) => copies.get(attachment.id) ?? attachment;
+  return {
+    ...message,
+    ...(message.attachments ? { attachments: message.attachments.map(file) } : {}),
+    ...(message.voiceRecording ? { voiceRecording: file(message.voiceRecording) } : {}),
+  };
+}

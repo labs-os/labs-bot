@@ -1,0 +1,323 @@
+import { parseRecord } from "@openbot/contracts/json-value";
+import { type DynamicRecord, isDynamicRecord, isNumber, isString } from "@openbot/contracts/runtime-values";
+import {
+  TELEGRAM_LINK_CODE_PATTERN,
+  type TelegramReplyParameters,
+} from "@openbot/contracts/signal-protocol/telegram-route";
+import type { InboundAction, InboundFile, InboundMessage, MessageTarget } from "../messaging-types";
+import type { TelegramChatState } from "./telegram-chats";
+
+export const TELEGRAM_CALLBACK_PREFIXES = { accept: "a:", decline: "d:", stop: "s:" } as const;
+
+export const TELEGRAM_DIRECT_THREAD = "dm";
+
+const GENERAL_TOPIC_ID = 1;
+const GENERAL_THREAD = "t0";
+
+const START_COMMAND = /^\/start(?:@[A-Za-z0-9_]{1,64})?\s+(\S+)$/u;
+
+export type TelegramUpdateEvent =
+  | { type: "message"; message: InboundMessage }
+  | { type: "action"; callbackQueryId: string; action: InboundAction | null }
+  | { type: "removed"; migratedTo: string | null }
+  | { type: "renamed"; title: string };
+
+export function parseTelegramUpdate(body: Uint8Array): DynamicRecord | null {
+  return parseRecord(new TextDecoder().decode(body));
+}
+
+function carriesLinkCode(text: string): boolean {
+  const code = START_COMMAND.exec(text.trim())?.[1];
+  return code !== undefined && TELEGRAM_LINK_CODE_PATTERN.test(code);
+}
+
+export function telegramLink(update: DynamicRecord): string | null {
+  const message = update.message;
+  if (!isDynamicRecord(message) || !isString(message.text) || !isDynamicRecord(message.chat)) return null;
+  if (!carriesLinkCode(message.text)) return null;
+  const chat = message.chat;
+  const isDirect = chat.type === "private";
+  const title = isString(chat.title) && chat.title.trim() ? chat.title.trim() : isDirect ? personName(chat) : "";
+  return title || String(chat.id);
+}
+
+export function telegramUpdateEvent(
+  update: DynamicRecord,
+  botId: string,
+  chatId: string,
+  state: TelegramChatState,
+): TelegramUpdateEvent | null {
+  if (telegramRemoval(update, botId, chatId)) return { type: "removed", migratedTo: telegramMigration(update, chatId) };
+  if (isDynamicRecord(update.my_chat_member)) return null;
+  const query = update.callback_query;
+  if (isDynamicRecord(query)) return callbackEvent(query, chatId, state);
+  const message = update.message;
+  if (!isDynamicRecord(message) || !isDynamicRecord(message.chat) || String(message.chat.id) !== chatId) return null;
+  if (isString(message.new_chat_title) && message.new_chat_title.trim()) {
+    state.title = message.new_chat_title.trim();
+    return { type: "renamed", title: state.title };
+  }
+  return messageEvent(message, botId, chatId, state);
+}
+
+export function telegramRemoval(update: DynamicRecord, botId: string, chatId: string): boolean {
+  const member = update.my_chat_member;
+  if (isDynamicRecord(member)) {
+    const user = isDynamicRecord(member.new_chat_member) ? member.new_chat_member.user : undefined;
+    const status = isDynamicRecord(member.new_chat_member) ? member.new_chat_member.status : undefined;
+    return isDynamicRecord(user) && String(user.id) === botId && (status === "left" || status === "kicked");
+  }
+  const message = update.message;
+  if (!isDynamicRecord(message) || !isDynamicRecord(message.chat) || String(message.chat.id) !== chatId) return false;
+  return (
+    message.migrate_to_chat_id !== undefined ||
+    (isDynamicRecord(message.left_chat_member) && String(message.left_chat_member.id) === botId)
+  );
+}
+
+export function telegramMigration(update: DynamicRecord, chatId: string): string | null {
+  const message = update.message;
+  if (!isDynamicRecord(message) || !isDynamicRecord(message.chat) || String(message.chat.id) !== chatId) return null;
+  const target = message.migrate_to_chat_id;
+  return isNumber(target) || isString(target) ? String(target) : null;
+}
+
+function messageEvent(
+  message: DynamicRecord,
+  botId: string,
+  chatId: string,
+  state: TelegramChatState,
+): TelegramUpdateEvent | null {
+  const from = message.from;
+  const messageId = message.message_id;
+  if (!isDynamicRecord(from) || !isNumber(messageId) || from.is_bot === true) return null;
+  const authorId = String(from.id);
+  state.rememberName(authorId, personName(from));
+  const rawText = isString(message.text) ? message.text : isString(message.caption) ? message.caption : "";
+  const entities = Array.isArray(message.entities)
+    ? message.entities
+    : Array.isArray(message.caption_entities)
+      ? message.caption_entities
+      : [];
+  const isDirect = isDynamicRecord(message.chat) && message.chat.type === "private";
+  if (carriesLinkCode(rawText)) return null;
+  const threadKey = threadKeyOf(message, state);
+  state.rememberThread(messageId, threadKey);
+  const reply = answeredMessage(message);
+  const replyFrom = reply && isDynamicRecord(reply.from) ? reply.from : null;
+  const replyToBot = replyFrom !== null && String(replyFrom.id) === botId;
+  const replyFiles = reply ? inboundFiles(reply) : [];
+  const replyText = reply
+    ? (isString(reply.text) ? reply.text : isString(reply.caption) ? reply.caption : "") || fileNames(replyFiles)
+    : "";
+  if (reply && replyFrom && !replyToBot && isNumber(reply.message_id)) {
+    const replyAuthor = String(replyFrom.id);
+    state.rememberName(replyAuthor, personName(replyFrom));
+    state.rememberMessage({
+      id: String(reply.message_id),
+      threadKey,
+      authorId: replyAuthor,
+      authorName: state.name(replyAuthor) ?? replyAuthor,
+      text: replyText,
+      sentAt: sentAt(reply.date),
+      ...(replyFiles.length ? { files: replyFiles } : {}),
+    });
+  }
+  const quotedText = isDynamicRecord(message.quote) && isString(message.quote.text) ? message.quote.text : "";
+  const replyTo =
+    reply && replyFrom && (quotedText || replyText)
+      ? {
+          authorName: state.name(String(replyFrom.id)) ?? (personName(replyFrom) || String(replyFrom.id)),
+          text: quotedText || replyText,
+          mentionedUserIds: [],
+          sentAt: sentAt(reply.date),
+        }
+      : null;
+  const { text, mentioned } = withoutMention(rawText, entities, botId, state.botUsername);
+  const files = inboundFiles(message);
+  state.rememberMessage({
+    id: String(messageId),
+    threadKey,
+    authorId,
+    authorName: state.name(authorId) ?? authorId,
+    text: text || fileNames(files),
+    sentAt: sentAt(message.date),
+    ...(files.length ? { files } : {}),
+  });
+  const addressed = isDirect || mentioned || replyToBot;
+  if (!addressed && !inReplyChain(message, reply, state)) return null;
+  state.rememberAddressed(messageId);
+  if (isString(message.media_group_id)) state.rememberAddressed(message.media_group_id);
+  return {
+    type: "message",
+    message: {
+      dedupKey: `${chatId}:${messageId}`,
+      platformChannelId: chatId,
+      threadKey,
+      target: { platformChannelId: chatId, replyThreadId: `${threadKey}:${messageId}` },
+      platformMessageId: String(messageId),
+      isDirect,
+      requiresLink: !addressed,
+      authorId,
+      text,
+      mentionedUserIds: [],
+      files,
+      replyTo,
+    },
+  };
+}
+
+function callbackEvent(query: DynamicRecord, chatId: string, state: TelegramChatState): TelegramUpdateEvent | null {
+  if (!isString(query.id)) return null;
+  const callbackQueryId = query.id;
+  const from = query.from;
+  const message = query.message;
+  const data = query.data;
+  if (
+    !isDynamicRecord(from) ||
+    !isDynamicRecord(message) ||
+    !isNumber(message.message_id) ||
+    !isDynamicRecord(message.chat) ||
+    String(message.chat.id) !== chatId ||
+    !isString(data)
+  )
+    return { type: "action", callbackQueryId, action: null };
+  const actorId = String(from.id);
+  state.rememberName(actorId, personName(from));
+  const target: MessageTarget = {
+    platformChannelId: chatId,
+    replyThreadId: `${threadKeyOf(message, state)}:${message.message_id}`,
+  };
+  const common = { actorId, target, platformMessageId: String(message.message_id) };
+  const token = (prefix: string) => (data.startsWith(prefix) ? data.slice(prefix.length) : null);
+  const accept = token(TELEGRAM_CALLBACK_PREFIXES.accept);
+  if (accept)
+    return {
+      type: "action",
+      callbackQueryId,
+      action: { type: "approval", decision: "accept", token: accept, ...common },
+    };
+  const decline = token(TELEGRAM_CALLBACK_PREFIXES.decline);
+  if (decline)
+    return {
+      type: "action",
+      callbackQueryId,
+      action: { type: "approval", decision: "decline", token: decline, ...common },
+    };
+  const stop = token(TELEGRAM_CALLBACK_PREFIXES.stop);
+  if (stop) return { type: "action", callbackQueryId, action: { type: "stop", token: stop, ...common } };
+  return { type: "action", callbackQueryId, action: null };
+}
+
+function isForum(message: DynamicRecord): boolean {
+  return isDynamicRecord(message.chat) && message.chat.is_forum === true;
+}
+
+function answeredMessage(message: DynamicRecord): DynamicRecord | null {
+  const reply = isDynamicRecord(message.reply_to_message) ? message.reply_to_message : null;
+  const isTopicStart =
+    isForum(message) && message.is_topic_message === true && reply?.message_id === message.message_thread_id;
+  return isTopicStart ? null : reply;
+}
+
+function inReplyChain(message: DynamicRecord, reply: DynamicRecord | null, state: TelegramChatState): boolean {
+  if (!isForum(message)) return reply !== null || message.message_thread_id !== undefined;
+  return [reply?.message_id, message.media_group_id].some(
+    (id) => (isNumber(id) || isString(id)) && state.wasAddressed(id),
+  );
+}
+
+function threadKeyOf(message: DynamicRecord, state: TelegramChatState): string {
+  const chat = isDynamicRecord(message.chat) ? message.chat : {};
+  if (chat.type === "private") return TELEGRAM_DIRECT_THREAD;
+  const threadId = isNumber(message.message_thread_id) ? message.message_thread_id : null;
+  if (chat.is_forum === true) return `t${message.is_topic_message === true && threadId ? threadId : 0}`;
+  if (threadId) return String(threadId);
+  const reply = isDynamicRecord(message.reply_to_message) ? message.reply_to_message : null;
+  if (reply && isNumber(reply.message_id)) return state.threadOf(reply.message_id) ?? String(reply.message_id);
+  return String(message.message_id);
+}
+
+export function telegramPlacement(target: MessageTarget): {
+  message_thread_id?: number;
+  reply_parameters?: TelegramReplyParameters;
+} {
+  const [, replyTo = ""] = (target.replyThreadId ?? "").split(":");
+  const threadKey = telegramThreadKey(target);
+  const topic = threadKey.startsWith("t") ? Number(threadKey.slice(1)) : 0;
+  const replyId = /^[0-9]+$/u.test(replyTo) ? Number(replyTo) : /^[0-9]+$/u.test(threadKey) ? Number(threadKey) : 0;
+  return {
+    ...(Number.isSafeInteger(topic) && topic > 0 ? { message_thread_id: topic } : {}),
+    ...(Number.isSafeInteger(replyId) && replyId > 0
+      ? { reply_parameters: { message_id: replyId, allow_sending_without_reply: true } }
+      : {}),
+  };
+}
+
+export function telegramThreadKey(target: MessageTarget): string {
+  const threadKey = (target.replyThreadId ?? TELEGRAM_DIRECT_THREAD).split(":")[0] ?? TELEGRAM_DIRECT_THREAD;
+  return threadKey === `t${GENERAL_TOPIC_ID}` ? GENERAL_THREAD : threadKey;
+}
+
+function withoutMention(
+  text: string,
+  entities: unknown[],
+  botId: string,
+  botUsername: string,
+): { text: string; mentioned: boolean } {
+  const handle = botUsername ? `@${botUsername.toLowerCase()}` : null;
+  const cuts: Array<{ offset: number; length: number }> = [];
+  for (const entity of entities) {
+    if (!isDynamicRecord(entity) || !isNumber(entity.offset) || !isNumber(entity.length)) continue;
+    const { offset, length } = entity;
+    const part = text.slice(offset, offset + length).toLowerCase();
+    if (entity.type === "mention" && handle !== null && part === handle) cuts.push({ offset, length });
+    else if (entity.type === "text_mention" && isDynamicRecord(entity.user) && String(entity.user.id) === botId)
+      cuts.push({ offset, length });
+    else if (entity.type === "bot_command" && handle !== null && part.endsWith(handle))
+      cuts.push({ offset: offset + length - handle.length, length: handle.length });
+  }
+  if (!cuts.length) return { text: text.trim(), mentioned: false };
+  cuts.sort((a, b) => b.offset - a.offset);
+  const stripped = cuts.reduce((body, cut) => body.slice(0, cut.offset) + body.slice(cut.offset + cut.length), text);
+  return { text: stripped.trim(), mentioned: true };
+}
+
+function inboundFiles(message: DynamicRecord): InboundFile[] {
+  const files = new Map<string, InboundFile>();
+  const add = (value: unknown, fallbackName: string, fallbackType: string) => {
+    if (!isDynamicRecord(value) || !isString(value.file_id)) return;
+    if (files.has(value.file_id)) return;
+    files.set(value.file_id, {
+      id: value.file_id,
+      name: isString(value.file_name) && value.file_name ? value.file_name : fallbackName,
+      mimeType: isString(value.mime_type) ? value.mime_type : fallbackType,
+      size: isNumber(value.file_size) ? value.file_size : 0,
+      url: value.file_id,
+    });
+  };
+  if (Array.isArray(message.photo)) {
+    add(message.photo.filter(isDynamicRecord).at(-1), "photo.jpg", "image/jpeg");
+  }
+  add(message.document, "document", "application/octet-stream");
+  add(message.video, "video.mp4", "video/mp4");
+  add(message.audio, "audio.mp3", "audio/mpeg");
+  add(message.voice, "voice.ogg", "audio/ogg");
+  add(message.animation, "animation.mp4", "video/mp4");
+  add(message.video_note, "video-note.mp4", "video/mp4");
+  return [...files.values()];
+}
+
+function fileNames(files: readonly InboundFile[]): string {
+  return files.map((file) => file.name).join(", ");
+}
+
+function personName(value: DynamicRecord): string {
+  const name = [value.first_name, value.last_name].filter(isString).join(" ").trim();
+  if (name) return name;
+  return isString(value.username) ? value.username : "";
+}
+
+function sentAt(date: unknown): string {
+  return new Date((isNumber(date) ? date : Date.now() / 1_000) * 1_000).toISOString();
+}

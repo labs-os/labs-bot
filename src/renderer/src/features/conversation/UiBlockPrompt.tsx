@@ -1,0 +1,339 @@
+import { type VaultItemKind, type VaultSaveInput, vaultFormValues } from "@openbot/contracts/ipc";
+import {
+  type ConversationUiBlock,
+  isSecretFormField,
+  UI_API_KEY_SCOPE_FIELD_ID,
+  UI_BLOCK_SUBMIT_ACTION_ID,
+  UI_VAULT_SECRET_FIELDS,
+  type UiBlockResponse,
+  type UiBlockState,
+  uiBlockAnswersFromResponse,
+  uiBlockFallbackQuestions,
+  uiBlockOutcomeText,
+  uiConfirmAnswersWithPreview,
+} from "@openbot/contracts/ui-blocks";
+import { localizeHostCard } from "@openbot/i18n/source-languages";
+import { ArchiveThreadsCard } from "@openbot/ui/features/conversation/ArchiveThreadsCard";
+import { HealthRequestCard } from "@openbot/ui/features/conversation/HealthRequestCard";
+import { MarkdownMessageText } from "@openbot/ui/features/conversation/MarkdownMessageText";
+import { UiBlockingBlock } from "@openbot/ui/features/conversation/ui-blocks/UiBlockingBlock";
+import { ignoreEarlyPointerAnswers } from "@openbot/ui/features/conversation/ui-blocks/ui-block-support";
+import type { VaultRequestScope } from "@openbot/ui/features/vault/VaultPanel";
+import { VaultRequestCard } from "@openbot/ui/features/vault/VaultRequestCard";
+import { useText } from "@openbot/ui/text";
+import { createMemo, createSignal, onCleanup, onSettled, Show, untrack } from "solid-js";
+import type { ConversationProps, ConversationThreads, PromptAnswer } from "./conversation-types";
+import type { PromptSubmission } from "./prompt-submissions";
+
+export interface UiBlockPromptProps extends Pick<ConversationProps, "agents"> {
+  block: ConversationUiBlock;
+  agentId?: string | undefined;
+  threads?: Pick<ConversationThreads, "tasks" | "onRestoreThreads"> | undefined;
+  onSelectAgent: (agentId: string) => void;
+  onOpenLink: (url: string) => void;
+  onAnswer?: PromptAnswer | undefined;
+  sent?: { submission: PromptSubmission; follow: () => Promise<boolean> } | undefined;
+  canEditPreview?: boolean | undefined;
+  answersAsMember?: boolean | undefined;
+  onUnsentPreviewChange?: ((text: string | undefined) => void) | undefined;
+  confirmingActionId?: string | undefined;
+  onConfirmingChange?: ((actionId: string | undefined) => void) | undefined;
+  onUnsavedKeyChange?: ((save: (() => Promise<boolean>) | undefined) => void) | undefined;
+  onAnswered?: (() => void) | undefined;
+  elementRef?: ((element: HTMLElement | undefined) => void) | undefined;
+}
+
+interface ApiKeyRequest {
+  keyFieldId: string;
+  name: string;
+  placeholder: string | undefined;
+  submit: string | undefined;
+  scope: VaultRequestScope;
+}
+
+function apiKeyRequestOf(block: ConversationUiBlock): ApiKeyRequest | undefined {
+  const spec = block.spec;
+  if (!block.apiKey || spec.type !== "form") return undefined;
+  const key = spec.fields.find(isSecretFormField);
+  const scope = spec.fields.find((field) => field.id === UI_API_KEY_SCOPE_FIELD_ID);
+  if (!key || (scope?.kind !== "segmented" && scope?.kind !== "select")) return undefined;
+  const [first] = scope.options;
+  if (first === undefined) return undefined;
+  return {
+    keyFieldId: key.id,
+    name: key.label ?? key.id,
+    placeholder: "placeholder" in key ? key.placeholder : undefined,
+    submit: spec.submit,
+    scope: { label: scope.label ?? scope.id, options: scope.options, value: scope.value ?? first },
+  };
+}
+
+type Submission = { phase: "sending" } | { phase: "failed"; message: string } | { phase: "sent"; state: UiBlockState };
+
+function createSubmission(props: UiBlockPromptProps) {
+  const { t, errorMessage } = useText();
+  const sent = untrack(() => props.sent);
+  const [submission, change] = createSignal<Submission | undefined>(sent && { phase: "sending" });
+  const current = () => {
+    const host = props.block.state;
+    const local = submission();
+    return host.status === "pending" && local?.phase === "sent" ? local.state : host;
+  };
+  const error = () => {
+    const result = submission();
+    return result?.phase === "failed" ? result.message : undefined;
+  };
+  const busy = () => submission()?.phase === "sending";
+  let sending = sent !== undefined;
+  async function send(answers: Parameters<PromptAnswer>[0], state: UiBlockState, vault = false, skipped = false) {
+    if (sending || !props.onAnswer || current().status !== "pending") return;
+    sending = true;
+    change({ phase: "sending" });
+    let failure: unknown;
+    let accepted = false;
+    try {
+      accepted = await props.onAnswer(answers, {
+        skipped,
+        state,
+        onError(cause) {
+          failure = cause;
+        },
+      });
+    } catch (cause) {
+      failure = cause;
+    } finally {
+      sending = false;
+    }
+    if (accepted) return showSent(state);
+    if (vault) {
+      change(undefined);
+      throw failure ?? new Error(t("uiBlock.error.answerFailed"));
+    }
+    showFailure(failure);
+  }
+  function showSent(state: UiBlockState) {
+    change({ phase: "sent", state });
+    props.onAnswered?.();
+  }
+  function showFailure(failure: unknown) {
+    const fallback = t("uiBlock.error.answerFailed");
+    change({ phase: "failed", message: failure === undefined ? fallback : errorMessage(failure, fallback) });
+  }
+  async function followSent({ submission, follow }: NonNullable<UiBlockPromptProps["sent"]>) {
+    let failure: unknown;
+    const accepted = await follow().catch((cause) => {
+      failure = cause;
+      return false;
+    });
+    sending = false;
+    if (!accepted) showFailure(submission.failure ?? failure);
+    else if (submission.state) showSent(submission.state);
+    else props.onAnswered?.();
+  }
+  onSettled(() => {
+    if (sent) void followSent(sent);
+  });
+  return { current, busy, error, send };
+}
+
+export function UiBlockPrompt(props: UiBlockPromptProps) {
+  const { t, format, sourceText, locale } = useText();
+  const shownSpec = createMemo(() =>
+    props.block.spec.type === "confirm" ? localizeHostCard(props.block.spec, locale()) : props.block.spec,
+  );
+  const { current, busy, error, send } = createSubmission(props);
+  const register = (element: HTMLElement | undefined) => {
+    if (element) ignoreEarlyPointerAnswers(element, () => state().status === "pending");
+    props.elementRef?.(element);
+  };
+  onCleanup(() => register(undefined));
+  const state = createMemo(() => {
+    const snapshot = current();
+    if (snapshot.status === "answered" && snapshot.response) {
+      const outcome = uiBlockOutcomeText(shownSpec(), snapshot.response, format.list);
+      if (outcome.trim()) return { ...snapshot, outcome };
+    }
+    if (snapshot.status === "closed" && snapshot.outcome) return { ...snapshot, outcome: sourceText(snapshot.outcome) };
+    return snapshot;
+  });
+  let previewDraft: string | undefined;
+  const unsentPreview = () => {
+    const spec = props.block.spec;
+    return spec.type === "confirm" && previewDraft?.trim() && previewDraft !== spec.preview ? previewDraft : undefined;
+  };
+
+  function changePreviewDraft(draft: string | undefined): void {
+    previewDraft = draft;
+    props.onUnsentPreviewChange?.(unsentPreview());
+  }
+
+  async function respond(response: UiBlockResponse, preview?: string) {
+    const answers = uiConfirmAnswersWithPreview(props.block.spec, response, preview);
+    props.onUnsentPreviewChange?.(undefined);
+    await send(answers, { response, status: "answered" });
+    if (busy() || error() !== undefined) props.onUnsentPreviewChange?.(unsentPreview());
+  }
+
+  function skip() {
+    const cancelled: Parameters<PromptAnswer>[0] = {};
+    for (const { id } of uiBlockFallbackQuestions(props.block.spec)) cancelled[id] = [];
+    void send(cancelled, { status: "closed" }, false, true);
+  }
+  const decline = () => (props.onAnswer ? skip : undefined);
+  const apiKeyRequest = createMemo(() => apiKeyRequestOf(props.block));
+
+  const prefill = () => {
+    const apiKey = apiKeyRequest();
+    if (apiKey) return { name: apiKey.name };
+    const spec = props.block.spec;
+    if (spec.type !== "form") return {};
+    return Object.fromEntries(
+      spec.fields.flatMap((field) => (field.kind === "text" && field.value ? [[field.id, field.value]] : [])),
+    );
+  };
+
+  function itemAnswer(input: VaultSaveInput, scope: string | undefined): [Record<string, string>, readonly string[]] {
+    const apiKey = apiKeyRequest();
+    if (apiKey && input.kind === "apiKey")
+      return [
+        { [apiKey.keyFieldId]: input.key ?? "", [UI_API_KEY_SCOPE_FIELD_ID]: scope ?? apiKey.scope.value },
+        [apiKey.keyFieldId],
+      ];
+    return [vaultFormValues(input), UI_VAULT_SECRET_FIELDS];
+  }
+
+  async function saveVaultItem(input: VaultSaveInput, scope?: string): Promise<void> {
+    const answer = props.onAnswer;
+    if (!answer || state().status !== "pending") return;
+    const [answerValues, secrets] = itemAnswer(input, scope);
+    const values = Object.fromEntries(Object.entries(answerValues).filter(([, value]) => value !== ""));
+    const response: UiBlockResponse = { actionId: UI_BLOCK_SUBMIT_ACTION_ID, values };
+    const kept = Object.fromEntries(Object.entries(values).filter(([id]) => !secrets.includes(id)));
+    await send(
+      uiBlockAnswersFromResponse(props.block.spec, response),
+      {
+        status: "answered",
+        response: { actionId: response.actionId, values: kept },
+      },
+      true,
+    );
+  }
+  const vaultRequest = (): VaultItemKind | undefined =>
+    props.block.vault?.kind ?? (apiKeyRequest() ? "apiKey" : undefined);
+
+  const archiveApproved = () => state().response?.actionId === "archive";
+  const archivedThreadIds = () => {
+    if (!archiveApproved()) return [];
+    const open = new Set(props.threads?.tasks.flatMap((task) => (task.state === "closed" ? [] : [task.id])));
+    return (props.block.archiveThreads ?? []).flatMap(({ id }) => (open.has(id) ? [] : [id]));
+  };
+  const archiveUndone = () => archiveApproved() && archivedThreadIds().length === 0;
+
+  return (
+    <Show when={props.block.health} fallback={vaultOrBlockCard()}>
+      {(health) => (
+        <HealthRequestCard
+          title={props.block.spec.title ?? ""}
+          request={health()}
+          status={state().status}
+          outcome={state().outcome}
+          busy={busy()}
+          error={error()}
+          onDecline={decline()}
+          elementRef={register}
+        />
+      )}
+    </Show>
+  );
+
+  function vaultOrBlockCard() {
+    return (
+      <Show when={vaultRequest()} fallback={archiveOrBlockCard()}>
+        {(kind) => (
+          <VaultRequestCard
+            kind={kind()}
+            title={props.block.spec.title ?? ""}
+            agentName={props.agents.find((agent) => agent.id === props.agentId)?.name}
+            prefill={prefill()}
+            scope={apiKeyRequest()?.scope}
+            keyPlaceholder={apiKeyRequest()?.placeholder}
+            submitLabel={apiKeyRequest()?.submit}
+            status={state().status}
+            closedOutcome={state().outcome}
+            saved={props.block.vault?.saved}
+            values={state().response?.values}
+            error={error()}
+            busy={busy()}
+            onSave={props.onAnswer ? saveVaultItem : undefined}
+            onSkip={decline()}
+            onUnsavedKeyChange={props.onUnsavedKeyChange}
+            elementRef={register}
+          />
+        )}
+      </Show>
+    );
+  }
+
+  function archiveOrBlockCard() {
+    return (
+      <Show when={props.block.archiveThreads} fallback={uiBlockCard()}>
+        {(threads) => (
+          <ArchiveThreadsCard
+            title={shownSpec().title ?? ""}
+            threads={threads()}
+            status={state().status}
+            outcome={archiveUndone() ? t("conversation.threads.archiveCard.undone") : state().outcome}
+            archivedCount={archivedThreadIds().length}
+            busy={busy()}
+            disabled={!props.onAnswer}
+            error={error()}
+            onArchive={() => void respond({ actionId: "archive" })}
+            onCancel={() => void respond({ actionId: "cancel" })}
+            onUndo={props.threads?.onRestoreThreads && (() => props.threads?.onRestoreThreads?.(archivedThreadIds()))}
+            elementRef={register}
+          />
+        )}
+      </Show>
+    );
+  }
+
+  function renderPreview(body: string) {
+    const links = {
+      get agents() {
+        return props.agents;
+      },
+      get onSelectAgent() {
+        return props.onSelectAgent;
+      },
+      get onOpenLink() {
+        return props.onOpenLink;
+      },
+    };
+    return (
+      <div class="message-markdown">
+        <MarkdownMessageText {...links} imagesAsLinks math={false} body={body} />
+      </div>
+    );
+  }
+
+  function uiBlockCard() {
+    return (
+      <UiBlockingBlock
+        spec={shownSpec()}
+        state={state()}
+        busy={busy()}
+        error={error()}
+        disabled={!props.onAnswer}
+        onRespond={respond}
+        canEditPreview={props.canEditPreview}
+        refusedActionIds={props.answersAsMember ? props.block.adminActionIds : undefined}
+        onPreviewDraftChange={changePreviewDraft}
+        confirmingActionId={props.confirmingActionId}
+        onConfirmingChange={props.onConfirmingChange}
+        onSkip={decline()}
+        elementRef={register}
+        renderPreview={renderPreview}
+      />
+    );
+  }
+}

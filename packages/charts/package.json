@@ -1,0 +1,38 @@
+{
+  "name": "@openbot/charts",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "exports": {
+    "./sparkline": "./src/Sparkline.tsx",
+    "./chat-chart": "./src/ChatChart.tsx",
+    "./arriving-chat-chart": "./src/ArrivingChatChart.tsx"
+  },
+  "scripts": {
+    "typecheck": "bun ../../scripts/type-checker.ts --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@fontsource-variable/inter": "catalog:",
+    "@openbot/brand": "workspace:*",
+    "@openbot/contracts": "workspace:*",
+    "@openbot/i18n": "workspace:*",
+    "@openbot/ui": "workspace:*",
+    "d3-array": "catalog:",
+    "d3-sankey": "catalog:",
+    "d3-scale": "catalog:",
+    "d3-shape": "catalog:"
+  },
+  "peerDependencies": {
+    "@solidjs/web": "catalog:",
+    "solid-js": "2.0.3"
+  },
+  "devDependencies": {
+    "@types/d3-array": "catalog:",
+    "@types/d3-sankey": "catalog:",
+    "@types/d3-scale": "catalog:",
+    "@types/d3-shape": "catalog:",
+    "storybook-solidjs-vite": "^10.7.1",
+    "typescript": "catalog:"
+  }
+}

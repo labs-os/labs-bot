@@ -1,0 +1,495 @@
+import assert from "node:assert/strict";
+import { type ChildProcess, spawn } from "node:child_process";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer, type Server } from "node:http";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { EXPECTED_SCHEMA_FINGERPRINT } from "@muse-code/sdk";
+import type { McpServerConfig } from "@openbot/contracts/ipc";
+import { sourceText } from "@openbot/i18n/source";
+import { type AgentClient, MuseSessionInUseError } from "../src/backend/agent-client";
+import { runCauseEffect } from "../src/backend/effect-boundary";
+import type { McpServerDrop } from "../src/backend/mcp-provider-shapes";
+import { MuseAgentClient, type MuseProviderOptions } from "../src/backend/muse-client";
+import { getRecord, getString } from "../src/backend/protocol";
+import { asTransport } from "./mcp-e2e-support";
+import { runTurn, startThread, stopClients } from "./provider-fakes/host";
+
+const OUT = resolve(import.meta.dirname, "../.openbot-build/muse-chat-drop-e2e");
+
+const EXIT_DELAY_MS = 1_500;
+
+const fixture = `#!${process.execPath}
+const fs = require("node:fs");
+const path = require("node:path");
+const readline = require("node:readline");
+const send = (entry) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...entry }) + "\\n");
+const items = new Map();
+const decided = new Set();
+const lateApprovalTurns = new Map();
+const lateApproval = (sessionId, approvalId) => ({
+  sessionId, approvalId,
+  currentRequirementId: { approvalId, sourceIndex: 0 },
+  availableChoices: [{ choiceId: "allow-once", decision: "approved", scope: "once", label: "Allow" },
+    { choiceId: "deny", decision: "denied", scope: "once", label: "Deny" }],
+  subject: { kind: "mcpTool" },
+});
+const lockOf = (id) => path.join(process.env.HOME, id + ".lock");
+const holderOf = (id) => { try { return Number(fs.readFileSync(lockOf(id), "utf8")); } catch { return 0; } };
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const lines = readline.createInterface({ input: process.stdin });
+lines.on("close", () => setTimeout(() => process.exit(0), ${EXIT_DELAY_MS}));
+lines.on("line", (line) => {
+  const message = JSON.parse(line);
+  const p = message.params || {};
+  const result = (value) => send({ id: message.id, result: value });
+  if (message.method === "initialize") {
+    return result({ experimentalApi: false, grantedCapabilities: ["sessionMcp"],
+      museHome: process.env.HOME, platformFamily: "unix", platformOs: process.platform,
+      schema: { version: 1, fingerprint: process.env.FIXTURE_FINGERPRINT },
+      serverInfo: { name: "chat-drop-fixture", version: "1" },
+      sessionDurability: "durable", userAgent: "local-e2e" });
+  }
+  if (message.method === "initialized") return;
+  if (message.method === "session/start" || message.method === "session/resume") {
+    const file = path.join(process.env.HOME, p.sessionId + ".json");
+    if (message.method === "session/start") fs.writeFileSync(file, "{}");
+    else if (!fs.existsSync(file)) {
+      return send({ id: message.id, error: { code: -32602, message: "saved session required" } });
+    }
+    fs.writeFileSync(path.join(process.env.HOME, "apps.json"), JSON.stringify(p.config?.mcpServers ?? {}));
+    const holder = holderOf(p.sessionId);
+    if (holder && holder !== process.pid && alive(holder)) {
+      return send({ id: message.id, error: { code: -32010, message: "session " + p.sessionId + " is already in use",
+        data: { kind: "sessionInUse", retryable: false, sessionId: p.sessionId } } });
+    }
+    fs.writeFileSync(lockOf(p.sessionId), String(process.pid));
+    fs.appendFileSync(path.join(process.env.HOME, "opened.jsonl"), JSON.stringify(p.sessionId) + "\\n");
+    return result({ session: { sessionId: p.sessionId } });
+  }
+  if (message.method === "session/read") {
+    return result({ session: { sessionId: p.sessionId },
+      history: { mode: "inline", items: items.get(p.sessionId) || [], snapshot: null },
+      pendingRequests: [], viewCursor: "1" });
+  }
+  if (message.method === "session/compact") {
+    result({ commandId: p.commandId, status: "accepted" });
+    return send({ method: "item/completed",
+      params: { sessionId: p.sessionId, item: { itemId: "compaction", kind: "compaction", status: 5 } } });
+  }
+  if (message.method === "approval/decide") {
+    fs.appendFileSync(path.join(process.env.HOME, "decisions.jsonl"), JSON.stringify(p.approvalId) + "\\n");
+    if (decided.has(p.approvalId)) {
+      return send({ id: message.id, error: { code: -32054, message: "approval already resolved",
+        data: { kind: "approvalAlreadyResolved" } } });
+    }
+    decided.add(p.approvalId);
+    result({ approvalId: p.approvalId, commandId: p.commandId, status: "accepted", terminal: true });
+    const { sessionId } = p;
+    const turnId = lateApprovalTurns.get(sessionId);
+    send({ method: "approval/resolved", params: { sessionId, approvalId: p.approvalId, decision: "approved",
+      itemId: "tool", policyResult: "allow", resolvedBy: "user", stageEvidence: [] } });
+    send({ method: "approval/updated", params: { ...lateApproval(sessionId, p.approvalId),
+      change: { kind: "reviewCompleted" } } });
+    return setTimeout(() => {
+      const reply = { itemId: turnId + "-reply", turnId, kind: "agentMessage", revision: 1, status: "completed", text: "OK" };
+      items.set(sessionId, [reply]);
+      send({ method: "item/completed", params: { sessionId, item: reply } });
+      send({ method: "turn/completed", params: { sessionId, turnId, terminal: "completed" } });
+    }, 300);
+  }
+  if (message.method !== "turn/start") {
+    return send({ id: message.id, error: { code: -32601, message: "unexpected " + message.method } });
+  }
+  const said = p.input.map((block) => block.text).join(" ");
+  const turnId = p.commandId;
+  const sessionId = p.sessionId;
+  result({ commandId: turnId, status: "accepted", turnId });
+  if (said.includes("late-approval")) {
+    lateApprovalTurns.set(sessionId, turnId);
+    return send({ method: "approval/requested", params: lateApproval(sessionId, "approval-" + turnId) });
+  }
+  if (said.includes("crash-now")) {
+    const half = { itemId: turnId + "-half", turnId, kind: "agentMessage", revision: 1, status: "completed", text: "half" };
+    items.set(sessionId, [half]);
+    process.stderr.write("fixture: the chat process crashed\\n");
+    const line = JSON.stringify({ jsonrpc: "2.0", method: "item/completed", params: { sessionId, item: half } });
+    return process.stdout.write(line + "\\n", () => process.exit(3));
+  }
+  if (said.includes("bad-approval")) {
+    return send({ method: "approval/requested", params: { sessionId, approvalId: 7 } });
+  }
+  if (said.includes("bad-terminal")) {
+    items.set(sessionId, []);
+    return send({ method: "turn/completed", params: { sessionId, turnId, terminal: 5 } });
+  }
+  if (said.includes("null-usage")) {
+    send({ method: "session/tokenUsage", params: { sessionId, turnId,
+      cumulative: { promptTokens: 10, totalTokens: 12, outputTokens: 2, cacheReadTokens: null } } });
+  }
+  const reply = { itemId: turnId + "-reply", turnId, kind: "agentMessage", revision: 1, status: "completed", text: "OK" };
+  items.set(sessionId, [reply]);
+  send({ method: "item/completed", params: { sessionId, item: reply } });
+  send({ method: "turn/completed", params: { sessionId, turnId, terminal: "completed" } });
+});
+`;
+
+const plainTool = { name: "plain", inputSchema: { type: "object", properties: { text: { type: "string" } } } };
+const loopingTools = [
+  { name: "root_loop", inputSchema: { type: "object", properties: { child: { $ref: "#" } } } },
+  {
+    name: "anchor_loop",
+    inputSchema: {
+      type: "object",
+      properties: { root: { $ref: "#Node" } },
+      $defs: { Node: { $anchor: "Node", type: "object", properties: { next: { $ref: "#Node" } } } },
+    },
+  },
+];
+
+interface AppRequest {
+  id?: number;
+  method: string;
+  params: { protocolVersion?: string; name?: string };
+}
+
+const appResult = ({ method, params }: AppRequest, tools: object[]) => {
+  if (method === "tools/list") return { tools };
+  if (method === "tools/call") return { content: [{ type: "text", text: `answer from ${params.name}` }] };
+  const serverInfo = { name: "app", version: "1" };
+  return { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo };
+};
+
+const localAppSource = (tools: object[]) => `const appResult = ${appResult.toString()};
+require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  const message = JSON.parse(line);
+  if (message.id === undefined) return;
+  const result = appResult(message, ${JSON.stringify(tools)});
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }) + "\\n");
+});
+`;
+
+interface GivenApp {
+  transport: string;
+  url: string;
+  headers: Record<string, string>;
+}
+
+interface AppAnswer {
+  tools: string[];
+  call: string;
+}
+
+async function useApp({ url, headers }: GivenApp): Promise<AppAnswer> {
+  const app = new Client({ name: "muse-e2e", version: "1" });
+  await app.connect(asTransport(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers } })));
+  const { tools } = await app.listTools();
+  const call = await app.callTool({ name: "plain", arguments: {} });
+  await app.close();
+  return { tools: tools.map(({ name }) => name), call: JSON.stringify(call.content) };
+}
+
+interface Step {
+  chat: string;
+  text: string;
+  status: string | null;
+  reply: string;
+}
+
+interface Report {
+  passed: boolean;
+  steps: Step[];
+  errors: { chat: string; message: string }[];
+  archived: string[];
+  clientExits: number;
+  approvalRequests: number;
+  approvalDecisions: string[];
+  runningAfterDrop: boolean | null;
+  heldChatError: string | null;
+  appDrops: readonly McpServerDrop[];
+  appAnswers: Record<string, AppAnswer>;
+}
+
+const root = await mkdtemp(join(tmpdir(), "openbot-muse-chat-drop-e2e-"));
+const report: Report = {
+  passed: false,
+  steps: [],
+  errors: [],
+  archived: [],
+  clientExits: 0,
+  approvalRequests: 0,
+  approvalDecisions: [],
+  runningAfterDrop: null,
+  heldChatError: null,
+  appDrops: [],
+  appAnswers: {},
+};
+const clients: AgentClient[] = [];
+const holders: ChildProcess[] = [];
+const webApps: Server[] = [];
+
+try {
+  const executable = join(root, "fixture.cjs");
+  const workspace = join(root, "workspace");
+  const home = join(root, "home");
+  await mkdir(workspace);
+  await mkdir(home);
+  await writeFile(executable, fixture);
+  await chmod(executable, 0o700);
+  const startClient = (requestTimeoutMs: number, options: Partial<MuseProviderOptions> = {}) => {
+    const started = new MuseAgentClient(
+      { executable, version: "fixture" },
+      {
+        apiKey: () => null,
+        requestTimeoutMs,
+        ...options,
+        env: { HOME: home, TMPDIR: root, FIXTURE_FINGERPRINT: EXPECTED_SCHEMA_FINGERPRINT },
+      },
+    );
+    clients.push(started);
+    started.start();
+    return started;
+  };
+  const client = startClient(8_000);
+  client.on("exit", () => {
+    report.clientExits += 1;
+  });
+  client.on("request", (request) => {
+    if (request.method !== "item/commandExecution/requestApproval") return;
+    report.approvalRequests += 1;
+    client.respond(request.id, { decision: "accept" });
+  });
+  const names = new Map<string, string>();
+  client.on("notification", (notification) => {
+    const chat = names.get(getString(notification.params, "threadId") ?? "") ?? "unknown";
+    if (notification.method === "error")
+      report.errors.push({ chat, message: getString(getRecord(notification.params, "error"), "message") ?? "" });
+    if (notification.method === "thread/archived") report.archived.push(chat);
+  });
+  const params = { cwd: workspace, runtimeWorkspaceRoots: [workspace], developerInstructions: "Be brief." };
+  const first = await startThread(client, params);
+  const second = await startThread(client, params);
+  names.set(first, "first");
+  names.set(second, "second");
+  const turn = async (thread: string, text: string) => {
+    const result = await runTurn(client, thread, { text, timeoutMs: 15_000 });
+    report.steps.push({ chat: names.get(thread) ?? "unknown", text, status: result.status, reply: result.reply });
+    return result;
+  };
+
+  assert.equal((await turn(first, "one")).status, "completed", "The first chat answers.");
+  const dropped = await turn(second, "crash-now");
+  report.runningAfterDrop = client.running;
+  assert.equal(dropped.status, "failed", "The dropped chat's turn fails.");
+  assert.ok(dropped.reply.includes("half"), "The partial reply stays in the chat.");
+  assert.deepEqual(
+    report.errors.filter((entry) => entry.chat === "second").map((entry) => entry.message),
+    [sourceText("error.provider.museChatStopped")],
+    "The dropped chat says, in plain words, that Muse stopped and to send the message again.",
+  );
+  assert.deepEqual(report.archived, ["second"], "Only the dropped chat is unloaded.");
+  assert.equal(report.runningAfterDrop, true, "The Muse client keeps running.");
+  assert.equal((await turn(first, "two")).status, "completed", "The other chat keeps working.");
+
+  await runCauseEffect(client.request("thread/resume", { threadId: second, ...params }, (value) => value));
+  assert.equal((await turn(second, "three")).status, "completed", "The next message resumes the dropped chat.");
+
+  assert.equal((await turn(first, "null-usage")).status, "completed", "An unreadable event does not stop the chat.");
+  assert.equal((await turn(first, "bad-terminal")).status, "failed", "An unreadable turn end fails only that turn.");
+  assert.equal((await turn(first, "four")).status, "completed", "The chat answers after an unreadable turn end.");
+
+  const compacted = new Promise<string | null>((settle, fail) => {
+    const timer = setTimeout(() => fail(new Error("The compaction did not end.")), 15_000);
+    const ended = (notification: { method: string; params?: unknown }) => {
+      if (notification.method !== "turn/completed" || getString(notification.params, "threadId") !== first) return;
+      clearTimeout(timer);
+      client.off("notification", ended);
+      settle(getString(getRecord(notification.params, "turn"), "status"));
+    };
+    client.on("notification", ended);
+  });
+  await runCauseEffect(client.request("thread/compact/start", { threadId: first }, (value) => value));
+  assert.equal(await compacted, "failed", "An unreadable compaction item ends the compaction.");
+  assert.equal((await turn(first, "after-compaction")).status, "completed", "The chat answers after it.");
+
+  const waiting = await turn(second, "bad-approval");
+  assert.equal(waiting.status, "failed", "An approval that OpenBot cannot read ends that chat's turn.");
+  assert.deepEqual(report.archived, ["second", "second"], "Only that chat is unloaded again.");
+  assert.equal((await turn(first, "five")).status, "completed", "The other chat keeps working.");
+  await runCauseEffect(client.request("thread/resume", { threadId: second, ...params }, (value) => value));
+  assert.equal((await turn(second, "six")).status, "completed", "The chat resumes after the unreadable approval.");
+
+  const archivedBefore = report.archived.length;
+  assert.equal(
+    (await turn(first, "late-approval")).status,
+    "completed",
+    "A review update that comes after the approval decision does not stop the chat.",
+  );
+  report.approvalDecisions = (await readFile(join(home, "decisions.jsonl"), "utf8")).trim().split("\n");
+  assert.equal(report.approvalRequests, 1, "OpenBot asks once for one approval.");
+  assert.equal(report.approvalDecisions.length, 1, "OpenBot decides the approval once.");
+  assert.equal(report.archived.length, archivedBefore, "The chat stays loaded.");
+  assert.equal(report.clientExits, 0, "The Muse client never exits.");
+
+  const resume = (owner: MuseAgentClient, threadId: string) =>
+    runCauseEffect(owner.request("thread/resume", { threadId, ...params }, (value) => value));
+  const answers = async (owner: MuseAgentClient, threadId: string, text: string) =>
+    assert.equal((await runTurn(owner, threadId, { text, timeoutMs: 15_000 })).status, "completed", text);
+  const opens = async (threadId: string) =>
+    (await readFile(join(home, "opened.jsonl"), "utf8")).split(JSON.stringify(threadId)).length - 1;
+  await runCauseEffect(client.releaseThread(first));
+  const opensBefore = await opens(first);
+  await Promise.all([resume(client, first), resume(client, first)]);
+  assert.equal(await opens(first), opensBefore + 1, "Two resumes at the same time open the chat once.");
+  await answers(client, first, "The chat answers after two resumes at the same time.");
+
+  const replacement = startClient(30_000);
+  const abandoned = startClient(8_000);
+  const opensBeforeStop = await opens(first);
+  const stopping = runCauseEffect(client.stop());
+  const abandonedResume = resume(abandoned, first).then(
+    () => null,
+    (error: unknown) => error,
+  );
+  await runCauseEffect(abandoned.stop());
+  await resume(replacement, first);
+  assert.ok((await abandonedResume) instanceof Error, "A resume that waits when its client stops fails.");
+  assert.equal(await opens(first), opensBeforeStop + 1, "A stopped client does not open the chat.");
+  await answers(replacement, first, "A new client resumes a chat that a stopping client still holds.");
+  await stopping;
+
+  const moved = startClient(30_000);
+  const unloaded: (string | null)[] = [];
+  replacement.on("notification", (notification) => {
+    if (notification.method === "thread/archived") unloaded.push(getString(notification.params, "threadId"));
+  });
+  await resume(moved, first);
+  assert.deepEqual(unloaded, [first], "The earlier client tells OpenBot that it no longer holds the chat.");
+  await answers(moved, first, "A chat moves to another client while its earlier client keeps running.");
+  assert.equal(replacement.running, true, "The earlier client keeps running.");
+  await runCauseEffect(moved.releaseThread(first));
+  await resume(replacement, first);
+
+  const busy = await startThread(moved, params);
+  const approval = new Promise<string | number>((settle) => {
+    moved.once("request", (request) => settle(request.id));
+  });
+  const busyTurn = runTurn(moved, busy, { text: "late-approval", timeoutMs: 40_000 });
+  const approvalId = await approval;
+
+  await runCauseEffect(replacement.releaseThread(first));
+  const holdChat = async (threadId: string, seconds: number) => {
+    const holder = spawn("sleep", [String(seconds)], { stdio: "ignore" });
+    holders.push(holder);
+    await writeFile(join(home, `${threadId}.lock`), String(holder.pid));
+  };
+  await Promise.all([holdChat(first, 3), holdChat(second, 120)]);
+  const [, busyRefusal, refused] = await Promise.all([
+    resume(replacement, first),
+    resume(replacement, busy).then(
+      () => null,
+      (error: unknown) => error,
+    ),
+    resume(replacement, second).then(
+      () => null,
+      (error: unknown) => error,
+    ),
+  ]);
+  await answers(replacement, first, "The chat answers after another process lets it go.");
+  assert.ok(busyRefusal instanceof MuseSessionInUseError, "A chat with a running turn does not move.");
+  moved.respond(approvalId, { decision: "accept" });
+  assert.equal((await busyTurn).status, "completed", "The running turn is not cut.");
+  assert.ok(refused instanceof MuseSessionInUseError, "A chat that another process keeps gives a typed error.");
+  report.heldChatError = refused.message;
+  assert.equal(report.heldChatError, sourceText("error.provider.museSessionInUse"), "The user reads plain text.");
+
+  const webApp = createServer((request, response) => {
+    let body = "";
+    request.on("data", (chunk) => {
+      body += chunk;
+    });
+    request.on("end", () => {
+      const message: AppRequest | null = request.method === "POST" ? JSON.parse(body) : null;
+      if (message?.id === undefined) return response.writeHead(message ? 202 : 405).end();
+      response.writeHead(200, { "content-type": "application/json" });
+      const result = appResult(message, [plainTool, ...loopingTools]);
+      response.end(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }));
+    });
+  });
+  webApps.push(webApp);
+  await new Promise<void>((done) => webApp.listen(0, "127.0.0.1", done));
+  const address = webApp.address();
+  assert.ok(address && typeof address === "object", "The web app listens on a port.");
+  const appConfig = (name: string): McpServerConfig => ({
+    id: name,
+    name,
+    transport: "stdio",
+    enabled: true,
+    command: process.execPath,
+    args: [join(root, `${name}.cjs`)],
+    env: [],
+    envPassthrough: [],
+    workingDirectory: "",
+    url: "",
+    headers: [],
+  });
+  await writeFile(join(root, "local.cjs"), localAppSource([...loopingTools, plainTool]));
+  await writeFile(join(root, "loops.cjs"), localAppSource(loopingTools));
+  await writeFile(join(root, "clean.cjs"), localAppSource([plainTool]));
+  const withApps = startClient(30_000, {
+    mcpServers: () => [
+      appConfig("local"),
+      { ...appConfig("web"), transport: "http", command: "", args: [], url: `http://127.0.0.1:${address.port}/mcp` },
+      appConfig("loops"),
+      appConfig("clean"),
+    ],
+    reportMcpDrops: (_provider, drops) => {
+      report.appDrops = drops;
+    },
+  });
+  const appChat = await startThread(withApps, params);
+  const givenApps = async (): Promise<Record<string, GivenApp>> =>
+    JSON.parse(await readFile(join(home, "apps.json"), "utf8"));
+  const given = await givenApps();
+  assert.equal(Object.keys(given).length, 3, "Only the app with no usable tool is held back.");
+  const givenAs = (apps: Record<string, GivenApp>, name: string) => {
+    const app = Object.entries(apps).find(([key]) => key.endsWith(name))?.[1];
+    assert.ok(app, `Muse gets the app ${name}.`);
+    return app;
+  };
+  assert.equal(givenAs(given, "clean").transport, "stdio", "An app with no loop keeps its direct start.");
+  const leftOut = loopingTools.map(({ name }) => name).join(", ");
+  assert.deepEqual(
+    report.appDrops,
+    [
+      { name: "local", reason: "tools_left_out", detail: leftOut },
+      { name: "web", reason: "tools_left_out", detail: leftOut },
+      { name: "loops", reason: "unsupported_schema", detail: "root_loop" },
+    ],
+    "The notice names each tool that is left out.",
+  );
+  for (const name of ["local", "web"]) {
+    report.appAnswers[name] = await useApp(givenAs(given, name));
+    assert.deepEqual(
+      report.appAnswers[name],
+      { tools: ["plain"], call: JSON.stringify([{ type: "text", text: "answer from plain" }]) },
+      `Muse can use the other tool of the app ${name}.`,
+    );
+  }
+  await runCauseEffect(withApps.releaseThread(appChat));
+  for (const name of ["local", "web"])
+    await assert.rejects(fetch(givenAs(given, name).url), `The relay of the app ${name} closes with the chat.`);
+  await resume(withApps, appChat);
+  assert.deepEqual((await useApp(givenAs(await givenApps(), "local"))).tools, ["plain"], "A resumed chat has the app.");
+  report.passed = true;
+} finally {
+  for (const holder of holders) holder.kill();
+  for (const webApp of webApps) webApp.close();
+  await stopClients(clients);
+  await rm(root, { recursive: true, force: true });
+  await mkdir(OUT, { recursive: true });
+  await writeFile(join(OUT, "report.json"), `${JSON.stringify(report, null, 2)}\n`);
+  process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+}

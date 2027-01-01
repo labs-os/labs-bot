@@ -1,0 +1,342 @@
+import type { MessagingConnection } from "@openbot/contracts/ipc";
+import { connectionKind, sharedOrchestrator, workspaceOrchestrator } from "@openbot/contracts/messaging-connections";
+import type { JSX } from "@solidjs/web";
+import { Match, Switch } from "solid-js";
+import type { TextValue } from "../../text";
+import {
+  BitwardenConnectorPanel,
+  type BitwardenConnectorPanelProps,
+  bitwardenStatus,
+} from "../settings/BitwardenConnectorPanel";
+import { pausedChannelState } from "../settings/ChannelParts";
+import { GITHUB_STATUS, GitHubConnectorPanel, type GitHubConnectorPanelProps } from "../settings/GitHubConnectorPanel";
+import {
+  type IntegrationAgent,
+  type IntegrationPageSlots,
+  type IntegrationStatus,
+  UNKNOWN_STATUS,
+} from "../settings/IntegrationLayout";
+import { channelReconnecting } from "../settings/messaging-reconnect";
+import {
+  ONEPASSWORD_STATUS,
+  OnePasswordConnectorPanel,
+  type OnePasswordConnectorPanelProps,
+} from "../settings/OnePasswordConnectorPanel";
+import {
+  ProtonPassConnectorPanel,
+  type ProtonPassConnectorPanelProps,
+  protonPassStatus,
+} from "../settings/ProtonPassConnectorPanel";
+import {
+  messagingPlatformText,
+  messagingStateUnknown,
+  SlackIntegrationPanel,
+  type SlackIntegrationPanelProps,
+  slackIntegrationState,
+} from "../settings/SlackIntegrationPanel";
+import {
+  TelegramIntegrationPanel,
+  type TelegramIntegrationPanelProps,
+  telegramIntegrationState,
+} from "../settings/TelegramIntegrationPanel";
+import {
+  WhatsAppConnectorPanel,
+  type WhatsAppConnectorPanelProps,
+  whatsappAgentAnswerers,
+  whatsappAgentState,
+} from "../settings/WhatsAppAgentPanel";
+import { whatsappIntegrationState } from "../settings/WhatsAppIntegrationPanel";
+
+export type ConnectorDetail =
+  | { id: "github"; props: GitHubConnectorPanelProps }
+  | { id: "onepassword"; props: OnePasswordConnectorPanelProps }
+  | { id: "bitwarden"; props: BitwardenConnectorPanelProps }
+  | { id: "protonpass"; props: ProtonPassConnectorPanelProps }
+  | { id: "slack" | "discord"; props: SlackIntegrationPanelProps }
+  | { id: "telegram"; props: TelegramIntegrationPanelProps }
+  | { id: "whatsapp"; props: WhatsAppConnectorPanelProps };
+
+export interface ConnectorSummary {
+  status: IntegrationStatus;
+  summary: string;
+  agents?: IntegrationAgent[] | undefined;
+}
+
+function unknownSummary(t: TextValue["t"]): ConnectorSummary {
+  return { status: UNKNOWN_STATUS.status, summary: t("connector.readFailed") };
+}
+
+export function connectorSummary(detail: ConnectorDetail, t: TextValue["t"]): ConnectorSummary {
+  switch (detail.id) {
+    case "github": {
+      const status = detail.props.status;
+      const header = GITHUB_STATUS[status.state];
+      return {
+        status: header.status,
+        summary:
+          status.state === "connected"
+            ? `@${status.login ?? ""}`
+            : status.state === "expired"
+              ? t("connector.github.expiredTitle")
+              : connectorDescription(detail, t),
+      };
+    }
+    case "onepassword": {
+      if (detail.props.statusError) return unknownSummary(t);
+      const status = detail.props.status;
+      const header = ONEPASSWORD_STATUS[status.state];
+      return {
+        status: header.status,
+        summary:
+          status.state === "connected" && status.loginCount !== null
+            ? t("connector.onePassword.loginCount", { count: status.loginCount })
+            : connectorDescription(detail, t),
+      };
+    }
+    case "bitwarden": {
+      if (detail.props.statusError) return unknownSummary(t);
+      return { status: bitwardenStatus(detail.props).status, summary: connectorDescription(detail, t) };
+    }
+    case "protonpass": {
+      if (detail.props.statusError) return unknownSummary(t);
+      const status = detail.props.status;
+      const header = protonPassStatus(detail.props);
+      return {
+        status: header.status,
+        summary:
+          header.status === "attention"
+            ? t("connector.protonPass.expiredTitle")
+            : status.state === "connected" && status.loginCount !== null
+              ? t("connector.protonPass.loginCount", { count: status.loginCount })
+              : connectorDescription(detail, t),
+      };
+    }
+    case "slack":
+    case "discord": {
+      if (messagingStateUnknown(detail.props)) return unknownSummary(t);
+      const { connections, agents } = detail.props;
+      const text = messagingPlatformText(detail.id);
+      const state = slackIntegrationState(connections, agents, detail.id);
+      if (connections.length > 1) {
+        const orchestrators = connections.flatMap((connection) => workspaceOrchestrator(connection, agents) ?? []);
+        return {
+          status: state.status,
+          summary:
+            state.attention > 0
+              ? t(text.attentionTitle, { count: state.attention })
+              : state.missingAgent > 0
+                ? t(text.noAgentTitle, { count: state.missingAgent })
+                : t(text.summaryMany, { count: connections.length }),
+          agents: orchestrators.filter(
+            (agent, index) => orchestrators.findIndex((other) => other.id === agent.id) === index,
+          ),
+        };
+      }
+      const [connection] = connections;
+      const orchestrator = connection ? workspaceOrchestrator(connection, agents) : null;
+      const workspace = connection?.workspaceName;
+      return {
+        status: state.status,
+        summary:
+          state.attention > 0
+            ? t(text.attentionTitle, { count: state.attention })
+            : workspace === undefined
+              ? t(text.description)
+              : channelReconnecting(connections)
+                ? t("connector.summaryReconnecting", { app: t(text.title) })
+                : orchestrator
+                  ? t(text.summaryConnected, { workspace })
+                  : t(text.summaryNoAgent, { workspace }),
+        agents: orchestrator ? [orchestrator] : [],
+      };
+    }
+    case "telegram": {
+      if (messagingStateUnknown(detail.props)) return unknownSummary(t);
+      const { connections, agents } = detail.props;
+      const state = telegramIntegrationState(connections, agents);
+      const orchestrator = sharedOrchestrator(connections, agents);
+      const count = connections.length;
+      return {
+        status: state.status,
+        summary:
+          state.attention > 0
+            ? t("connector.telegram.attentionTitle", { count: state.attention })
+            : count === 0
+              ? t("connector.telegram.description")
+              : channelReconnecting(connections)
+                ? t("connector.summaryReconnecting", { app: t("connector.telegram.title") })
+                : orchestrator
+                  ? t("connector.telegram.summaryConnected", { count })
+                  : t("connector.telegram.summaryNoAgent", { count }),
+        agents: orchestrator ? [orchestrator] : [],
+      };
+    }
+    case "whatsapp": {
+      const setup = detail.props.agentSetup;
+      if (setup && (setup.connections.length > 0 || detail.props.connections.length === 0)) {
+        if (messagingStateUnknown(setup)) return unknownSummary(t);
+        const state = whatsappAgentState(setup.connections, setup.loadError);
+        const count = setup.connections.length;
+        return {
+          status: state.status,
+          summary:
+            state.attention > 0
+              ? t("connector.whatsappAgent.attentionTitle", { count: state.attention })
+              : count === 0
+                ? t("connector.whatsappAgent.description")
+                : t("connector.whatsappAgent.summary", { count }),
+          agents: whatsappAgentAnswerers(setup.connections, setup.agents),
+        };
+      }
+      if (messagingStateUnknown(detail.props)) return unknownSummary(t);
+      const { connections, agents } = detail.props;
+      const state = whatsappIntegrationState(connections, agents);
+      const orchestrator = sharedOrchestrator(connections, agents);
+      const count = connections.length;
+      return {
+        status: state.status,
+        summary:
+          state.attention > 0
+            ? t("connector.whatsapp.attentionTitle", { count: state.attention })
+            : count === 0
+              ? t("connector.whatsapp.description")
+              : channelReconnecting(connections)
+                ? t("connector.summaryReconnecting", { app: t("connector.whatsapp.title") })
+                : orchestrator
+                  ? t("connector.whatsapp.summaryConnected", { count })
+                  : t("connector.whatsapp.summaryNoAgent", { count }),
+        agents: orchestrator ? [orchestrator] : [],
+      };
+    }
+  }
+}
+
+export function connectorNeedsAgent(detail: ConnectorDetail): boolean {
+  switch (detail.id) {
+    case "slack":
+    case "discord": {
+      const { connections, agents } = detail.props;
+      return (
+        connectionsWork(connections) && connections.some((connection) => !workspaceOrchestrator(connection, agents))
+      );
+    }
+    case "telegram": {
+      const { connections, agents } = detail.props;
+      return connectionsWork(connections) && sharedOrchestrator(connections, agents) === null;
+    }
+    case "whatsapp": {
+      const { agentSetup, connections, agents } = detail.props;
+      if (agentSetup && agentSetup.connections.length > 0) return false;
+      return connectionsWork(connections) && sharedOrchestrator(connections, agents) === null;
+    }
+    default:
+      return false;
+  }
+}
+
+function connectionsWork(connections: readonly MessagingConnection[]): boolean {
+  return (
+    connections.length > 0 &&
+    pausedChannelState(connections) === null &&
+    !channelReconnecting(connections) &&
+    connections.every((connection) => connectionKind(connection) !== "attention")
+  );
+}
+
+export function connectorDescription(detail: ConnectorDetail, t: TextValue["t"]): string {
+  switch (detail.id) {
+    case "github": {
+      const host = detail.props.hostName;
+      return host ? t("connector.github.descriptionHost", { host }) : t("connector.github.description");
+    }
+    case "onepassword": {
+      const host = detail.props.hostName;
+      return host ? t("connector.onePassword.descriptionHost", { host }) : t("connector.onePassword.description");
+    }
+    case "bitwarden": {
+      const host = detail.props.hostName;
+      return host ? t("connector.bitwarden.descriptionHost", { host }) : t("connector.bitwarden.description");
+    }
+    case "protonpass": {
+      const host = detail.props.hostName;
+      return host ? t("connector.protonPass.descriptionHost", { host }) : t("connector.protonPass.description");
+    }
+    case "slack":
+    case "discord":
+      return t(messagingPlatformText(detail.id).description);
+    case "telegram":
+      return t("connector.telegram.description");
+    case "whatsapp":
+      return detail.props.agentSetup ? t("connector.whatsappAgent.description") : t("connector.whatsapp.description");
+  }
+}
+
+export function ConnectorDetailPanel(
+  props: {
+    detail: ConnectorDetail;
+    setup?: boolean | undefined;
+    githubAgents?: JSX.Element;
+  } & IntegrationPageSlots,
+) {
+  const github = () => (props.detail.id === "github" ? props.detail : undefined);
+  const onePassword = () => (props.detail.id === "onepassword" ? props.detail : undefined);
+  const bitwarden = () => (props.detail.id === "bitwarden" ? props.detail : undefined);
+  const protonPass = () => (props.detail.id === "protonpass" ? props.detail : undefined);
+  const workspace = () => (props.detail.id === "slack" || props.detail.id === "discord" ? props.detail : undefined);
+  const telegram = () => (props.detail.id === "telegram" ? props.detail : undefined);
+  const whatsapp = () => (props.detail.id === "whatsapp" ? props.detail : undefined);
+  return (
+    <Switch>
+      <Match when={github()}>
+        {(detail) => (
+          <GitHubConnectorPanel
+            {...detail().props}
+            agents={props.githubAgents}
+            tagline={props.tagline}
+            details={props.details}
+          />
+        )}
+      </Match>
+      <Match when={onePassword()}>
+        {(detail) => <OnePasswordConnectorPanel {...detail().props} tagline={props.tagline} details={props.details} />}
+      </Match>
+      <Match when={bitwarden()}>
+        {(detail) => <BitwardenConnectorPanel {...detail().props} tagline={props.tagline} details={props.details} />}
+      </Match>
+      <Match when={protonPass()}>
+        {(detail) => <ProtonPassConnectorPanel {...detail().props} tagline={props.tagline} details={props.details} />}
+      </Match>
+      <Match when={workspace()}>
+        {(detail) => (
+          <SlackIntegrationPanel
+            {...detail().props}
+            platform={detail().id}
+            setup={props.setup}
+            tagline={props.tagline}
+            details={props.details}
+          />
+        )}
+      </Match>
+      <Match when={telegram()}>
+        {(detail) => (
+          <TelegramIntegrationPanel
+            {...detail().props}
+            setup={props.setup}
+            tagline={props.tagline}
+            details={props.details}
+          />
+        )}
+      </Match>
+      <Match when={whatsapp()}>
+        {(detail) => (
+          <WhatsAppConnectorPanel
+            {...detail().props}
+            setup={props.setup}
+            tagline={props.tagline}
+            details={props.details}
+          />
+        )}
+      </Match>
+    </Switch>
+  );
+}

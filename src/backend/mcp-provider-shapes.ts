@@ -1,0 +1,924 @@
+import { createHash } from "node:crypto";
+import { access } from "node:fs/promises";
+import { homedir } from "node:os";
+import { delimiter, isAbsolute, join } from "node:path";
+import {
+  type AgentProviderId,
+  COMPUTER_USE_MCP_SERVER_ID,
+  COMPUTER_USE_MCP_SERVER_NAME,
+  GITHUB_CONNECTOR_MCP_SERVER_ID,
+  isReservedMcpServerName,
+  type McpServerConfig,
+  type McpTransport,
+} from "@openbot/contracts/ipc";
+import { type DynamicRecord, isDynamicRecord } from "@openbot/contracts/runtime-values";
+import { sourceText } from "@openbot/i18n/source";
+import { Deferred, Effect, Option, Schema } from "effect";
+import { isPeerMcpServer } from "./agent/mcp-task-access";
+import { agentLaunchPath, isExecutable, isWindowsRunnable, windowsLaunchPath, windowsPathExtensions } from "./cli";
+import { withDockerInit } from "./docker-init";
+import { causeHelpers } from "./effect-boundary";
+import { isMissingFileError } from "./file-errors";
+import type { McpOperationError } from "./mcp-effects";
+import { CLAUDE_RESULT_FILES_HEADER } from "./mcp-result-pages";
+import { getRecord } from "./protocol";
+
+export type McpServerSource = (agentId?: string | null) => readonly McpServerConfig[];
+
+export interface McpToolRuntimes {
+  readonly binDirectories: readonly string[];
+  readonly commandAliases: Readonly<Record<string, string>>;
+  readonly catalogCommand?: (config: McpServerConfig) => McpCatalogCommand | "pending" | null;
+  readonly managedCommand?: (command: string) => string | "pending" | null;
+}
+
+interface McpCatalogCommand {
+  command: string;
+  args: readonly string[];
+  environment?: Readonly<Record<string, string>>;
+  firstPathDirectory?: string;
+}
+
+export const NO_MCP_TOOL_RUNTIMES: McpToolRuntimes = { binDirectories: [], commandAliases: {} };
+
+export type McpToolRuntimeSource = () => McpToolRuntimes;
+
+export interface McpEndpoint {
+  url: string;
+  authorization: string | null;
+  proxied: boolean;
+  signInEnded?: () => boolean;
+}
+
+export interface McpEndpointRefusal {
+  error: string;
+}
+
+export type McpEndpointSource = (
+  config: McpServerConfig,
+  agentId: string | null,
+) => Effect.Effect<McpEndpoint | McpEndpointRefusal, McpOperationError>;
+
+export type McpReconnectSource = (mcpServerId: string) => number;
+
+export const MCP_RECONNECT_HEADER = "X-OpenBot-Reconnect";
+const MCP_RECONNECT_ENV = "OPENBOT_MCP_RECONNECT";
+export const GITHUB_TEXT_PAGES_HEADER = "x-openbot-github-text-pages";
+
+type McpDropReason =
+  | "command_not_found"
+  | "working_directory_unsupported"
+  | "name_conflict"
+  | "provider_limit"
+  | "unusable"
+  | "failed_to_start"
+  | "failed_in_provider"
+  | "unsupported_schema"
+  | "unsupported_tool_name"
+  | "tools_left_out"
+  | "schema_check_pending";
+
+export interface McpServerDrop {
+  name: string;
+  reason: McpDropReason;
+  detail: string;
+  signIn?: boolean;
+}
+
+export interface McpSessionChat {
+  agentId: string;
+  threadId: string;
+}
+
+export type McpDropReporter = (
+  provider: AgentProviderId,
+  drops: readonly McpServerDrop[],
+  chat?: McpSessionChat | null,
+) => void;
+
+export interface McpToolFilter {
+  server: string;
+  accepts: (name: string, inputSchema: unknown, tool: unknown) => boolean;
+}
+
+export interface McpHandoff<T> {
+  servers: T;
+  dropped: McpServerDrop[];
+  filters?: McpToolFilter[];
+}
+
+const WORKING_DIRECTORY_UNSUPPORTED = "This provider cannot start a server in a working directory.";
+
+const NAME_CONFLICT = "Another MCP server has the same name for this provider.";
+
+export type UsableMcpServer =
+  | {
+      config: McpServerConfig;
+      command: string;
+      commandName?: string;
+      args: string[];
+      workingDirectory: string;
+      path: string | null;
+      runtimeEnvironment?: Readonly<Record<string, string>>;
+      firstPathDirectory?: string;
+      url: string;
+      authorization: string | null;
+      proxied: boolean;
+      signInEnded?: () => boolean;
+      error?: undefined;
+      reason?: undefined;
+    }
+  | {
+      config: McpServerConfig;
+      command?: undefined;
+      commandName?: undefined;
+      args?: undefined;
+      workingDirectory?: undefined;
+      path?: undefined;
+      runtimeEnvironment?: undefined;
+      firstPathDirectory?: undefined;
+      url?: undefined;
+      authorization?: undefined;
+      proxied?: undefined;
+      error: string;
+      reason: Exclude<McpDropReason, "working_directory_unsupported" | "name_conflict" | "provider_limit">;
+    };
+
+type UnusableMcpServer = Extract<UsableMcpServer, { error: string }>;
+
+export type ResolvedMcpServer = Extract<UsableMcpServer, { error?: undefined }>;
+
+function unusableDrop(server: UnusableMcpServer): McpServerDrop {
+  return { name: server.config.name, reason: server.reason, detail: server.error };
+}
+
+export function agentMcpServers(configs: readonly McpServerConfig[], computerUse: boolean): readonly McpServerConfig[] {
+  return computerUse ? configs : configs.filter((config) => config.id !== COMPUTER_USE_MCP_SERVER_ID);
+}
+
+export function computerUseParam(params: unknown): boolean {
+  return !isDynamicRecord(params) || params.computerUse !== false;
+}
+
+export function mcpAgentParam(params: unknown): string | null {
+  return isDynamicRecord(params) && typeof params.openbotAgentId === "string" ? params.openbotAgentId : null;
+}
+
+export function chatThreadParam(params: unknown): string | null {
+  return isDynamicRecord(params) && typeof params.openbotThreadId === "string" ? params.openbotThreadId : null;
+}
+
+export function mcpSessionChat(scope: Pick<SessionMcpScope, "agentId" | "chatThreadId">): McpSessionChat | null {
+  return scope.agentId && scope.chatThreadId ? { agentId: scope.agentId, threadId: scope.chatThreadId } : null;
+}
+
+export function withoutMcpServersParam(params: unknown): boolean {
+  return isDynamicRecord(params) && params.withoutMcpServers === true;
+}
+
+export function withoutPeerMcpServersParam(params: unknown): boolean {
+  return isDynamicRecord(params) && params.withoutPeerMcpServers === true;
+}
+
+export interface SessionMcpScope {
+  agentId: string | null;
+  chatThreadId: string | null;
+  computerUse: boolean;
+  withoutMcpServers: boolean;
+  withoutPeerMcpServers: boolean;
+}
+
+export function sessionMcpScope(params: unknown): SessionMcpScope {
+  return {
+    agentId: mcpAgentParam(params),
+    chatThreadId: chatThreadParam(params),
+    computerUse: computerUseParam(params),
+    withoutMcpServers: withoutMcpServersParam(params),
+    withoutPeerMcpServers: withoutPeerMcpServersParam(params),
+  };
+}
+
+export function sessionMcpServers(
+  source: McpServerSource | undefined,
+  { agentId, computerUse, withoutMcpServers, withoutPeerMcpServers }: Omit<SessionMcpScope, "chatThreadId">,
+): readonly McpServerConfig[] {
+  if (withoutMcpServers) return [];
+  const servers = agentMcpServers(source?.(agentId) ?? [], computerUse);
+  return withoutPeerMcpServers ? servers.filter((config) => !isPeerMcpServer(config)) : servers;
+}
+
+export const usableMcpServers = Effect.fnUntraced(function* (
+  configs: readonly McpServerConfig[],
+  tools: McpToolRuntimes = NO_MCP_TOOL_RUNTIMES,
+  endpoint?: McpEndpointSource,
+  agentId: string | null = null,
+) {
+  const candidates = configs.filter((config) => config.enabled && !isReservedMcpServerName(config.name));
+  return yield* Effect.forEach(candidates, (config) => usableMcpServer(config, tools, endpoint, agentId), {
+    concurrency: "unbounded",
+  });
+});
+
+export const usableMcpServer = Effect.fnUntraced(function* (
+  config: McpServerConfig,
+  tools: McpToolRuntimes = NO_MCP_TOOL_RUNTIMES,
+  endpoint?: McpEndpointSource,
+  agentId: string | null = null,
+): Effect.fn.Return<UsableMcpServer, McpShapeFailed> {
+  if (config.transport !== "stdio") {
+    const resolved = endpoint
+      ? yield* endpoint(config, agentId).pipe(Effect.mapError(({ cause }) => new McpShapeFailed({ cause })))
+      : { url: config.url, authorization: null, proxied: false };
+    if ("error" in resolved) return { config, error: resolved.error, reason: "unusable" };
+    return { config, command: "", args: [], workingDirectory: "", path: null, ...resolved };
+  }
+  const environment = mcpEnvironment(config);
+  const path = appendToolRuntimes(environment.PATH ?? (yield* defaultMcpPath(environment)), tools.binDirectories);
+  const catalog = tools.catalogCommand?.(config) ?? null;
+  if (catalog !== null && catalog !== "pending")
+    return {
+      config,
+      command: catalog.command,
+      args: [...catalog.args, ...config.args],
+      workingDirectory: expandHomePath(config.workingDirectory),
+      path: catalog.firstPathDirectory ? prependToPath(path, catalog.firstPathDirectory) : path,
+      ...(catalog.environment ? { runtimeEnvironment: catalog.environment } : {}),
+      ...(catalog.firstPathDirectory ? { firstPathDirectory: catalog.firstPathDirectory } : {}),
+      url: "",
+      authorization: null,
+      proxied: false,
+    };
+  const found = yield* resolveMcpCommand(config, path);
+  const command =
+    found?.command ?? tools.commandAliases[config.command.trim()] ?? currentManagedCommand(config.command, tools);
+  if (!command)
+    return {
+      config,
+      error: sourceText("error.backend.mcpCommandNotFound", { command: config.command }),
+      reason: "command_not_found",
+    };
+  return {
+    config,
+    command,
+    ...(found?.name ? { commandName: found.name } : {}),
+    args: yield* withDockerInit(command, config.args, {
+      ...process.env,
+      ...mcpEnvironment(config),
+      ...(path ? { PATH: path } : {}),
+    }),
+    workingDirectory: expandHomePath(config.workingDirectory),
+    path,
+    url: "",
+    authorization: null,
+    proxied: false,
+  };
+});
+
+const defaultMcpPath = Effect.fn("McpShape.defaultPath")(function* (environment: Record<string, string>) {
+  if (process.platform !== "win32") return yield* agentLaunchPath();
+  const setsOwnPath = Object.keys(environment).some((name) => name.toUpperCase() === "PATH");
+  return setsOwnPath ? null : yield* windowsLaunchPath();
+});
+
+function currentManagedCommand(command: string, tools: McpToolRuntimes): string | null {
+  const expanded = expandHomePath(command);
+  if (!isAbsolute(expanded)) return null;
+  const current = tools.managedCommand?.(expanded) ?? null;
+  return current === "pending" ? null : current;
+}
+
+function appendToolRuntimes(path: string | null, binDirectories: readonly string[]): string | null {
+  if (binDirectories.length === 0) return path;
+  const entries = (path ?? process.env.PATH ?? "").split(delimiter).filter((entry) => entry.length > 0);
+  for (const directory of binDirectories) if (!entries.includes(directory)) entries.push(directory);
+  return entries.join(delimiter);
+}
+
+function prependToPath(path: string | null, directory: string): string {
+  return [directory, path ?? process.env.PATH ?? ""].filter((entry) => entry.length > 0).join(delimiter);
+}
+
+function expandHomePath(value: string): string {
+  const trimmed = value.trim();
+  const homeRelative = process.platform === "win32" ? /^~[/\\]/u : /^~\//u;
+  if (trimmed !== "~" && !homeRelative.test(trimmed)) return trimmed;
+  const rest = trimmed.slice(2);
+  return rest ? join(homedir(), rest) : homedir();
+}
+
+export function isPaperDesktopServer(config: McpServerConfig): boolean {
+  return (
+    config.transport === "stdio" &&
+    config.command.trim() === "~/.paper/bin/paper" &&
+    config.args.length === 1 &&
+    config.args[0] === "mcp"
+  );
+}
+
+interface FoundMcpCommand {
+  command: string;
+  name?: string;
+}
+
+const resolvedCommands = new Map<string, Deferred.Deferred<FoundMcpCommand | null, McpShapeFailed>>();
+
+const resolveMcpCommand = Effect.fn("McpShape.resolveCommand")(function* (
+  config: McpServerConfig,
+  path: string | null,
+) {
+  const trimmed = expandHomePath(config.command);
+  if (!trimmed) return null;
+  if (isAbsolute(trimmed))
+    return (yield* isMissingCommandFile(trimmed, isPaperDesktopServer(config))) ? null : { command: trimmed };
+  if (trimmed.startsWith(".")) return { command: trimmed };
+  const key = `${path ?? ""}\u0000${trimmed}`;
+  const cached = resolvedCommands.get(key);
+  if (cached) return yield* Deferred.await(cached);
+  const pending = Deferred.makeUnsafe<FoundMcpCommand | null, McpShapeFailed>();
+  resolvedCommands.set(key, pending);
+  return yield* lookUpMcpCommand(trimmed, path).pipe(
+    Effect.tap((value) =>
+      Effect.sync(() => {
+        if (value === null && resolvedCommands.get(key) === pending) resolvedCommands.delete(key);
+      }),
+    ),
+    Effect.onExit((exit) => Deferred.done(pending, exit)),
+    Effect.uninterruptible,
+  );
+});
+
+const COMMAND_FILE_CHECK_MS = 2_000;
+
+const isMissingCommandFile = Effect.fn("McpShape.isMissingCommandFile")(
+  function* (command: string, checkWindowsExtensions = false) {
+    let candidates = [command];
+    if (process.platform === "win32" && !isWindowsRunnable(command, process.env.PATHEXT)) {
+      if (!checkWindowsExtensions) return false;
+      candidates = [...new Set([`${command}.exe`, ...windowsCommandNames(command, process.env.PATHEXT)])];
+    }
+    for (const candidate of candidates) {
+      const missing = yield* mcpShapeIo(() => access(candidate)).pipe(
+        Effect.as(false),
+        Effect.catch(({ cause }) =>
+          Effect.succeed(
+            isMissingFileError(cause) || (cause instanceof Error && "code" in cause && cause.code === "ENOTDIR"),
+          ),
+        ),
+      );
+      if (!missing) return false;
+    }
+    return true;
+  },
+  Effect.timeoutOrElse({ duration: COMMAND_FILE_CHECK_MS, orElse: () => Effect.succeed(false) }),
+);
+
+export function clearMcpCommandCache(): void {
+  resolvedCommands.clear();
+}
+
+export function pickWindowsExecutable(stdout: string, pathext: string | undefined): string | null {
+  const lines = stdout
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  return lines.find((line) => isWindowsRunnable(line, pathext)) ?? lines[0] ?? null;
+}
+
+const lookUpMcpCommand = Effect.fn("McpShape.lookUpCommand")(
+  function* (trimmed: string, path: string | null): Effect.fn.Return<FoundMcpCommand | null, McpShapeFailed> {
+    const windows = process.platform === "win32";
+    if (trimmed.includes("/") || (windows && trimmed.includes("\\"))) return null;
+    const names = windows ? windowsCommandNames(trimmed, process.env.PATHEXT) : [trimmed];
+    const value = path ?? process.env.PATH ?? "";
+    let notRunnable: string | null = null;
+    let nameFindsSameFile = !windows && path !== null;
+    for (const folder of windows ? windowsPathEntries(value) : value.split(delimiter)) {
+      if (!isAbsolute(folder)) {
+        nameFindsSameFile = false;
+        continue;
+      }
+      for (const name of names) {
+        const candidate = join(folder, name);
+        const found = yield* isExecutable(candidate).pipe(Effect.timeoutOption(COMMAND_FILE_CHECK_MS));
+        if (Option.isNone(found)) {
+          nameFindsSameFile = false;
+          break;
+        }
+        if (!found.value) continue;
+        if (!windows || isWindowsRunnable(candidate, process.env.PATHEXT))
+          return { command: candidate, ...(nameFindsSameFile ? { name: trimmed } : {}) };
+        notRunnable ??= candidate;
+      }
+    }
+    return notRunnable === null ? null : { command: notRunnable };
+  },
+  Effect.catch(() => Effect.succeed(null)),
+);
+
+function windowsPathEntries(value: string): string[] {
+  return (value.match(/(?:"[^"]*"|[^;"])+/gu) ?? []).map((entry) => entry.replaceAll('"', "").trim());
+}
+
+function windowsCommandNames(command: string, pathext: string | undefined): string[] {
+  if (isWindowsRunnable(command, pathext)) return [command];
+  return [...windowsPathExtensions(pathext).map((extension) => `${command}${extension}`), command];
+}
+
+export const needsManagedRuntime = Effect.fn("McpShape.needsManagedRuntime")(function* (
+  config: McpServerConfig,
+  tools: McpToolRuntimes,
+) {
+  if (config.transport !== "stdio") return false;
+  if (tools.catalogCommand?.(config) === "pending") return true;
+  const command = expandHomePath(config.command);
+  if (isAbsolute(command))
+    return tools.managedCommand?.(command) === "pending" && (yield* isMissingCommandFile(command));
+  const resolved = yield* usableMcpServer(config, tools);
+  return resolved.error !== undefined && resolved.reason === "command_not_found";
+});
+
+const APPLE_READ_SECONDS_ENV = "OPENBOT_APPLE_READ_SECONDS";
+const ANSWER_BEFORE_CALL_LIMIT_MS = 5_000;
+
+export function mcpLaunchEnvironment(server: UsableMcpServer, callLimitMs?: number): Record<string, string> {
+  const environment = { ...server.runtimeEnvironment, ...mcpEnvironment(server.config) };
+  if (server.path) environment.PATH = server.path;
+  if (server.firstPathDirectory && callLimitMs !== undefined)
+    environment[APPLE_READ_SECONDS_ENV] ??= String((callLimitMs - ANSWER_BEFORE_CALL_LIMIT_MS) / 1000);
+  return environment;
+}
+
+export function mcpEnvironment(config: McpServerConfig): Record<string, string> {
+  const environment: Record<string, string> = {};
+  for (const name of config.envPassthrough) {
+    const value = process.env[name];
+    if (value !== undefined) environment[name] = value;
+  }
+  for (const pair of config.env) environment[pair.key] = pair.value;
+  return environment;
+}
+
+export type ClaudeMcpServer =
+  | { type: "stdio"; command: string; args: string[]; env: Record<string, string>; cwd?: string }
+  | { type: "http"; url: string; headers: Record<string, string> };
+
+export function claudeMcpServers(
+  servers: readonly UsableMcpServer[],
+  userAgent?: string,
+  resultFiles = false,
+): McpHandoff<Record<string, ClaudeMcpServer>> {
+  const record: Record<string, ClaudeMcpServer> = {};
+  const dropped: McpServerDrop[] = [];
+  for (const server of servers) {
+    if (server.error !== undefined) {
+      dropped.push(unusableDrop(server));
+      continue;
+    }
+    const { config } = server;
+    record[config.name] =
+      config.transport === "stdio"
+        ? {
+            type: "stdio",
+            command: server.command,
+            args: server.args,
+            env: mcpLaunchEnvironment(server),
+            ...(server.workingDirectory ? { cwd: server.workingDirectory } : {}),
+          }
+        : {
+            type: "http",
+            url: server.url,
+            headers: {
+              ...withUserAgent(mcpHandoffHeaders(server), userAgent),
+              ...(resultFiles && server.proxied ? { [CLAUDE_RESULT_FILES_HEADER]: "1" } : {}),
+            },
+          };
+  }
+  return { servers: record, dropped };
+}
+
+export function withSavedCommandNames(
+  handed: Record<string, ClaudeMcpServer>,
+  servers: readonly UsableMcpServer[],
+): Record<string, ClaudeMcpServer> {
+  const named = { ...handed };
+  for (const { config, commandName } of servers) {
+    const server = named[config.name];
+    if (commandName && server?.type === "stdio") named[config.name] = { ...server, command: commandName };
+  }
+  return named;
+}
+
+function withUserAgent(headers: Record<string, string>, userAgent: string | undefined): Record<string, string> {
+  if (!userAgent || Object.keys(headers).some((key) => key.toLowerCase() === "user-agent")) return headers;
+  return { ...headers, "User-Agent": userAgent };
+}
+
+export type AcpMcpServer =
+  | { name: string; command: string; args: string[]; env: Array<{ name: string; value: string }>; cwd?: string }
+  | { type: "http"; name: string; url: string; headers: Array<{ name: string; value: string }> };
+
+export function acpMcpServerName(
+  config: McpServerConfig,
+  own: readonly string[] = [],
+  form: (name: string) => string = (name) => name,
+): string {
+  const name = form(providerMcpServerName(config.name));
+  if (config.id === COMPUTER_USE_MCP_SERVER_ID || !own.includes(name)) return name;
+  const renamed = form(`openbot_${name}`);
+  return own.includes(renamed) || isReservedMcpServerName(renamed) ? name : renamed;
+}
+
+function joinUnderscores(name: string): string {
+  return name.replace(/_{2,}/gu, "_").replace(/_+$/u, "");
+}
+
+const DEVIN_NAME_HASH_LENGTH = 8;
+
+export function devinMcpServerName(name: string): string {
+  const joined = joinUnderscores(name);
+  if (joined === name) return name;
+  const hash = createHash("sha256").update(name).digest("hex").slice(0, DEVIN_NAME_HASH_LENGTH);
+  return `${joined || "server"}_${hash}`;
+}
+
+export function grokMcpServerName(name: string): string {
+  const joined = joinUnderscores(name);
+  if (joined === "") return "server";
+  return /^[A-Za-z_]/u.test(joined) ? joined : `_${joined}`;
+}
+
+function ownMcpConnectionUrl(url: string, owner: readonly string[]): string {
+  const id = createHash("sha256").update(JSON.stringify(owner)).digest("hex").slice(0, 16);
+  return `${url}${url.includes("#") ? "-" : "#"}connection-${id}`;
+}
+
+export interface McpForwarder {
+  command: string;
+  args: readonly string[];
+}
+
+export type McpForwarderSource = () => Effect.Effect<McpForwarder | null>;
+
+export function forwardedMcpServer(server: AcpMcpServer, { command, args }: McpForwarder): AcpMcpServer {
+  if (!("type" in server)) return server;
+  return {
+    name: server.name,
+    command,
+    args: [...args],
+    env: [
+      { name: "OPENBOT_MCP_URL", value: server.url },
+      {
+        name: "OPENBOT_MCP_HEADERS",
+        value: JSON.stringify(Object.fromEntries(server.headers.map(({ name, value }) => [name, value]))),
+      },
+    ],
+  };
+}
+
+export type AcpStdioRelay = "all" | "non-computer-use" | "working-directory" | "none" | "confined";
+
+export function relaysAcpStdioServer(relay: AcpStdioRelay, server: Exclude<AcpMcpServer, { type: "http" }>): boolean {
+  return (
+    relay === "all" ||
+    (relay === "non-computer-use" && server.name !== COMPUTER_USE_MCP_SERVER_NAME) ||
+    (relay === "working-directory" && server.cwd !== undefined)
+  );
+}
+
+function workingDirectoryDrop(name: string, relay: AcpStdioRelay): McpServerDrop {
+  return {
+    name,
+    reason: "working_directory_unsupported",
+    detail:
+      relay === "confined" ? sourceText("error.backend.mcpWorkingDirectoryConfined") : WORKING_DIRECTORY_UNSUPPORTED,
+  };
+}
+
+export function acpMcpServers(
+  servers: readonly UsableMcpServer[],
+  own: readonly string[] = [],
+  form?: (name: string) => string,
+  relay: AcpStdioRelay = "none",
+  limit = Number.POSITIVE_INFINITY,
+  connectionOwner: readonly string[] | null = null,
+  callLimitMs?: number,
+): McpHandoff<AcpMcpServer[]> {
+  const entries: AcpMcpServer[] = [];
+  const dropped: McpServerDrop[] = [];
+  const configured = new Set(servers.map((server) => server.config.name));
+  for (const server of servers) {
+    if (server.error !== undefined) {
+      dropped.push(unusableDrop(server));
+      continue;
+    }
+    const { config } = server;
+    if (entries.length >= limit) {
+      dropped.push({
+        name: config.name,
+        reason: "provider_limit",
+        detail: sourceText("error.backend.mcpProviderLimit"),
+      });
+      continue;
+    }
+    const name = acpMcpServerName(config, own, form);
+    if (
+      entries.some((entry) => entry.name === name) ||
+      (name !== config.name && (configured.has(name) || isReservedMcpServerName(name)))
+    ) {
+      dropped.push({ name: config.name, reason: "name_conflict", detail: NAME_CONFLICT });
+      continue;
+    }
+    if (config.transport === "stdio") {
+      if (
+        config.workingDirectory &&
+        (relay === "none" ||
+          relay === "confined" ||
+          (relay === "non-computer-use" && config.id === COMPUTER_USE_MCP_SERVER_ID))
+      ) {
+        dropped.push(workingDirectoryDrop(config.name, relay));
+        continue;
+      }
+      entries.push({
+        name,
+        command: server.command,
+        args: server.args,
+        env: Object.entries(mcpLaunchEnvironment(server, callLimitMs)).map(([name, value]) => ({ name, value })),
+        ...(config.workingDirectory ? { cwd: server.workingDirectory } : {}),
+      });
+    } else {
+      entries.push({
+        type: "http",
+        name,
+        url:
+          connectionOwner && !server.proxied
+            ? ownMcpConnectionUrl(server.url, [config.id, ...connectionOwner])
+            : server.url,
+        headers: Object.entries(mcpHandoffHeaders(server)).map(([name, value]) => ({ name, value })),
+      });
+    }
+  }
+  return { servers: entries, dropped };
+}
+
+export type CodexMcpServer =
+  | {
+      command: string;
+      args: string[];
+      env: Record<string, string>;
+      cwd?: string;
+      enabled?: boolean;
+      startup_timeout_sec?: number;
+      tool_input_schema_max_bytes?: number;
+      tools?: DynamicRecord;
+    }
+  | {
+      url: string;
+      http_headers: Record<string, string>;
+      startup_timeout_sec?: number;
+      tool_input_schema_max_bytes?: number;
+    };
+
+export const CODEX_PLACEHOLDER_COMMAND = "openbot-mcp";
+export const CODEX_PLACEHOLDER_URL = "http://127.0.0.1:1";
+const CODEX_STDIO_STARTUP_TIMEOUT_SEC = 60;
+const CODEX_MCP_CALL_LIMIT_MS = 300_000;
+const CODEX_TOOL_INPUT_SCHEMA_MAX_BYTES = 65_536;
+
+export type CodexOwnTransports = Readonly<Record<string, McpTransport>>;
+
+export interface CodexOwnServers {
+  disabled: Record<string, CodexDisabledMcpServer>;
+  turnedOff: Record<string, CodexDisabledMcpServer>;
+  transports: CodexOwnTransports;
+  read: DynamicRecord | null;
+}
+
+export function codexOwnTransports(configured: DynamicRecord | null): CodexOwnTransports {
+  return Object.fromEntries(
+    Object.entries(configured ?? {}).flatMap(([name, entry]): Array<[string, McpTransport]> => {
+      if (!isDynamicRecord(entry)) return [];
+      if (typeof entry.command === "string" && entry.command !== CODEX_PLACEHOLDER_COMMAND) return [[name, "stdio"]];
+      if (typeof entry.url === "string" && entry.url !== CODEX_PLACEHOLDER_URL) return [[name, "http"]];
+      return [];
+    }),
+  );
+}
+
+export function isTurnedOffCodexPlaceholder(entry: DynamicRecord | null): boolean {
+  return (
+    entry?.enabled === false && (entry.command === CODEX_PLACEHOLDER_COMMAND || entry.url === CODEX_PLACEHOLDER_URL)
+  );
+}
+
+export function codexTurnedOffServers(configured: DynamicRecord | null): Record<string, CodexDisabledMcpServer> {
+  return Object.fromEntries(
+    Object.entries(codexServersOff(configured)).filter(
+      ([name]) => !isTurnedOffCodexPlaceholder(getRecord(configured, name)),
+    ),
+  );
+}
+
+function codexServersOff(configured: DynamicRecord | null): Record<string, CodexDisabledMcpServer> {
+  return Object.fromEntries(
+    Object.keys(configured ?? {}).map((name) => {
+      const entry = getRecord(configured, name);
+      const tools = getRecord(entry, "tools");
+      return [name, { enabled: false, ...codexPlaceholderTransport(entry), ...(tools ? { tools } : {}) }];
+    }),
+  );
+}
+
+function codexPlaceholderTransport(entry: DynamicRecord | null): Pick<CodexDisabledMcpServer, "command" | "url"> {
+  if (typeof entry?.command === "string") return { command: CODEX_PLACEHOLDER_COMMAND };
+  if (typeof entry?.url === "string") return { url: CODEX_PLACEHOLDER_URL };
+  return {};
+}
+
+export const codexDisabledServers = Effect.fn("McpShape.codexDisabledServers")(function* (
+  readConfig: () => Effect.Effect<DynamicRecord, McpShapeFailed>,
+): Effect.fn.Return<CodexOwnServers, McpShapeFailed> {
+  const config = yield* readConfig();
+  const configured = getRecord(getRecord(config, "config"), "mcp_servers");
+  return {
+    disabled: codexServersOff(configured),
+    turnedOff: codexTurnedOffServers(configured),
+    transports: codexOwnTransports(configured),
+    read: config,
+  };
+});
+
+export interface CodexDisabledMcpServer {
+  enabled: false;
+  command?: string;
+  url?: string;
+  tools?: DynamicRecord;
+}
+
+export function providerMcpServerName(name: string): string {
+  return name.replace(/[^A-Za-z0-9_-]/gu, "_");
+}
+
+export interface CodexMcpRelaySpec {
+  readonly url: string;
+  readonly headers: Record<string, string>;
+}
+
+interface CodexMcpHandoff extends McpHandoff<Record<string, CodexMcpServer>> {
+  relays: Record<string, CodexMcpRelaySpec>;
+}
+
+export function codexMcpServerKey(config: McpServerConfig, own: CodexOwnTransports = {}): string {
+  const name = providerMcpServerName(config.name);
+  if (config.id === COMPUTER_USE_MCP_SERVER_ID) return name;
+  const renamed = `openbot_${name}`;
+  const renamedTaken = Object.hasOwn(own, renamed) || isReservedMcpServerName(renamed);
+  return renamedTaken && (!Object.hasOwn(own, name) || own[name] === config.transport) ? name : renamed;
+}
+
+function codexMcpServerKeyTaken(
+  key: string,
+  config: McpServerConfig,
+  own: CodexOwnTransports,
+  record: Readonly<Record<string, CodexMcpServer>>,
+): boolean {
+  if (Object.hasOwn(record, key)) return true;
+  if (key === providerMcpServerName(config.name)) return false;
+  return Object.hasOwn(own, key) || isReservedMcpServerName(key);
+}
+
+export function codexThreadMcpServers(
+  { disabled, turnedOff }: Pick<CodexOwnServers, "disabled" | "turnedOff">,
+  servers: Readonly<Record<string, CodexMcpServer>>,
+  loadsToolsOnDemand: boolean,
+): Record<string, CodexMcpServer | CodexDisabledMcpServer> {
+  const record: Record<string, CodexMcpServer | CodexDisabledMcpServer> = { ...turnedOff, ...servers };
+  for (const [name, server] of Object.entries(servers)) {
+    const tools = disabled[name]?.tools;
+    record[name] = {
+      ...(tools ? { tools } : {}),
+      ...server,
+      ...(loadsToolsOnDemand && name !== COMPUTER_USE_MCP_SERVER_NAME
+        ? { tool_input_schema_max_bytes: CODEX_TOOL_INPUT_SCHEMA_MAX_BYTES }
+        : {}),
+      enabled: true,
+    };
+  }
+  return record;
+}
+
+export function codexServersAskingForChanges(
+  servers: Readonly<Record<string, CodexMcpServer | CodexDisabledMcpServer>>,
+): DynamicRecord {
+  return Object.fromEntries(
+    Object.entries(servers).map(([name, server]) => [
+      name,
+      "enabled" in server && server.enabled === false ? server : { ...server, default_tools_approval_mode: "writes" },
+    ]),
+  );
+}
+
+export function codexDirectMcpNamespaces(servers: Readonly<Record<string, CodexMcpServer>>): string[] {
+  return Object.hasOwn(servers, COMPUTER_USE_MCP_SERVER_NAME) ? [`mcp__${COMPUTER_USE_MCP_SERVER_NAME}`] : [];
+}
+
+export function searchableMcpServers(configs: readonly McpServerConfig[]): McpServerConfig[] {
+  return configs.filter((config) => config.enabled && config.id !== COMPUTER_USE_MCP_SERVER_ID);
+}
+
+export function openCodeMcpServers(configs: readonly McpServerConfig[]): McpServerConfig[] {
+  return configs.filter((config) => config.enabled && !isReservedMcpServerName(config.name));
+}
+
+export function codexMcpServers(
+  servers: readonly UsableMcpServer[],
+  own: CodexOwnTransports = {},
+  reconnects: McpReconnectSource = () => 0,
+): CodexMcpHandoff {
+  const record: Record<string, CodexMcpServer> = {};
+  const relays: Record<string, CodexMcpRelaySpec> = {};
+  const dropped: McpServerDrop[] = [];
+  for (const server of servers) {
+    if (server.error !== undefined) {
+      dropped.push(unusableDrop(server));
+      continue;
+    }
+    const name = codexMcpServerKey(server.config, own);
+    if (codexMcpServerKeyTaken(name, server.config, own, record)) {
+      dropped.push({ name: server.config.name, reason: "name_conflict", detail: NAME_CONFLICT });
+      continue;
+    }
+    const reconnect = reconnects(server.config.id);
+    if (server.config.transport === "stdio") {
+      record[name] = {
+        command: server.command,
+        args: server.args,
+        env: withReconnectValue(mcpLaunchEnvironment(server, CODEX_MCP_CALL_LIMIT_MS), MCP_RECONNECT_ENV, reconnect),
+        startup_timeout_sec: CODEX_STDIO_STARTUP_TIMEOUT_SEC,
+        ...(server.workingDirectory ? { cwd: server.workingDirectory } : {}),
+      };
+    } else {
+      const headers = mcpHandoffHeaders(server);
+      if (server.config.id === GITHUB_CONNECTOR_MCP_SERVER_ID && server.url.startsWith("http://127.0.0.1:"))
+        headers[GITHUB_TEXT_PAGES_HEADER] = "1";
+      if (!server.proxied && server.config.id !== GITHUB_CONNECTOR_MCP_SERVER_ID) {
+        relays[name] = { url: server.url, headers: { ...headers } };
+      }
+      record[name] = {
+        url: server.url,
+        http_headers: withReconnectValue(headers, MCP_RECONNECT_HEADER, reconnect),
+      };
+    }
+  }
+  return { servers: record, dropped, relays };
+}
+
+function withReconnectValue(values: Record<string, string>, name: string, reconnect: number): Record<string, string> {
+  const taken = Object.keys(values).some((key) => key.toLowerCase() === name.toLowerCase());
+  return reconnect === 0 || taken ? values : { ...values, [name]: String(reconnect) };
+}
+
+export function mcpFingerprintValues(configs: readonly McpServerConfig[]): string[] {
+  return configs
+    .filter((config) => config.enabled && !isReservedMcpServerName(config.name))
+    .map((config) =>
+      [
+        config.name,
+        config.transport,
+        fingerprintCommand(config),
+        config.args.join("\u0000"),
+        config.envPassthrough.join("\u0000"),
+        config.env.map((pair) => pair.key).join("\u0000"),
+        config.workingDirectory,
+        config.url,
+        config.headers.map((pair) => pair.key).join("\u0000"),
+        secretDigest(config),
+      ].join("\u0001"),
+    )
+    .sort();
+}
+
+function fingerprintCommand(config: McpServerConfig): string {
+  if (config.id !== COMPUTER_USE_MCP_SERVER_ID) return config.command;
+  return config.command.replace("/CuaDriver.app/Contents/MacOS/", "/");
+}
+
+function secretDigest(config: McpServerConfig): string {
+  const values = [...config.env, ...config.headers].map((pair) => `${pair.key}=${pair.value}`).join("\u0000");
+  return createHash("sha256").update(values).digest("hex");
+}
+
+export function mcpHandoffHeaders(server: ResolvedMcpServer): Record<string, string> {
+  if (server.proxied) return server.authorization ? { Authorization: `Bearer ${server.authorization}` } : {};
+  const headers = Object.fromEntries(server.config.headers.map((pair) => [pair.key, pair.value]));
+  const named = Object.keys(headers).some((key) => key.toLowerCase() === "authorization");
+  if (server.authorization && !named) headers.Authorization = `Bearer ${server.authorization}`;
+  return headers;
+}
+
+export class McpShapeFailed extends Schema.TaggedError<McpShapeFailed>()("McpShapeFailed", {
+  cause: Schema.Defect(),
+}) {}
+
+const { io: mcpShapeIo, rewrap: toMcpShapeFailed } = causeHelpers(McpShapeFailed);
+
+export { toMcpShapeFailed };

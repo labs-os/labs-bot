@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Labs Bot · A team of AI agents on your computer</title>
+  <meta name="description" content="Labs Bot is a local-first workspace that runs Codex, Claude, Gemini, Grok, and other agents as one team on your computer. Free for personal use. Labs also includes Shops at shops.sa.">
+  <meta name="theme-color" content="#070b16">
+  <meta property="og:title" content="Labs Bot · A team of AI agents on your computer">
+  <meta property="og:description" content="A persistent workspace for agent teams. Kept on your computer. By Labs.">
+  <meta property="og:type" content="website">
+  <meta property="og:locale" content="en_US">
+  <link rel="icon" type="image/svg+xml" href="/assets/labs-mark.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body data-lang="en">
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header" data-scrolled="false" data-menu-open="false">
+    <div class="container nav">
+      <a class="brand" href="/en/" aria-label="Labs · Home">
+        <img class="brand-mark" src="/assets/labs-mark.svg" alt="" width="40" height="40">
+        <span class="brand-copy">
+          <span class="brand-name">Labs</span>
+          <span class="brand-sub">Labs Bot</span>
+        </span>
+      </a>
+
+      <nav aria-label="Main navigation">
+        <ul class="nav-links" id="nav-links">
+          <li><a href="#features">Features</a></li>
+          <li><a href="#how">How it works</a></li>
+          <li><a href="#ecosystem">Labs ecosystem</a></li>
+          <li><a href="#pricing">Pricing</a></li>
+          <li><a href="#faq">FAQ</a></li>
+          <li><a href="https://shops.sa/" target="_blank" rel="noopener">Shops</a></li>
+        </ul>
+      </nav>
+
+      <div class="nav-actions">
+        <a class="lang-switch" href="/" lang="ar" hreflang="ar" aria-label="العربية">AR</a>
+        <a class="button button-primary button-small nav-cta" href="#download">Start free</a>
+        <button class="menu-toggle" type="button" aria-label="Open menu" aria-expanded="false" aria-controls="nav-links">
+          <span></span>
+          <span></span>
+          <span></span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <span class="eyebrow"><span class="eyebrow-dot"></span> Labs Bot · part of the Labs family</span>
+          <h1>A team of <span class="gradient-text">AI agents</span>, on your computer.</h1>
+          <p class="hero-lead">Run Codex, Claude, Gemini, Grok, and your own models in one persistent workspace. Agents hand work to each other, use tools, and cooperate with your real teammates · free for personal use.</p>
+          <div class="hero-actions">
+            <a class="button button-primary" href="#download">Download Labs Bot</a>
+            <a class="button button-ghost" href="#features">Explore features</a>
+          </div>
+          <ul class="hero-meta">
+            <li><svg class="check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4L19 6"/></svg> Your data stays on your device</li>
+            <li><svg class="check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4L19 6"/></svg> Use the AI plans you already pay for</li>
+            <li><svg class="check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4L19 6"/></svg> Free for personal use</li>
+          </ul>
+          <div class="platforms" aria-label="Supported platforms">
+            <span class="platform-chip">macOS</span>
+            <span class="platform-chip">Windows</span>
+            <span class="platform-chip">Linux</span>
+            <span class="platform-chip">iOS</span>
+            <span class="platform-chip">Android</span>
+          </div>
+        </div>
+
+        <div class="workspace" aria-label="Labs Bot workspace preview">
+          <div class="window">
+            <div class="window-bar">
+              <span class="window-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+              <span class="window-title">Labs Bot · Workspace</span>
+              <span class="window-live">Live</span>
+            </div>
+            <div class="window-body">
+              <aside class="window-side">
+                <span class="side-label">Workspace</span>
+                <span class="side-item" data-active="true"><span class="side-dot"></span> Launch team</span>
+                <span class="side-item"><span class="side-dot"></span> Channels</span>
+                <span class="side-item"><span class="side-dot"></span> Tasks</span>
+                <span class="side-item"><span class="side-dot"></span> Skills</span>
+                <span class="side-label" style="margin-block-start:14px">Files</span>
+                <span class="side-item"><span class="side-dot"></span> Data</span>
+                <span class="side-item"><span class="side-dot"></span> Design</span>
+              </aside>
+              <div class="window-main">
+                <div class="agent-grid">
+                  <div class="agent-card">
+                    <div class="agent-head"><span class="agent-name">Codex</span><span class="agent-state" data-busy="true">Working</span></div>
+                    <p class="agent-task">Builds the launch page and writes its tests.</p>
+                  </div>
+                  <div class="agent-card">
+                    <div class="agent-head"><span class="agent-name">Claude</span><span class="agent-state">Review</span></div>
+                    <p class="agent-task">Checks the UI logic and suggests improvements.</p>
+                  </div>
+                  <div class="agent-card">
+                    <div class="agent-head"><span class="agent-name">Gemini</span><span class="agent-state">Research</span></div>
+                    <p class="agent-task">Summarizes recent changes and drafts the guide.</p>
+                  </div>
+                  <div class="agent-card">
+                    <div class="agent-head"><span class="agent-name">Grok</span><span class="agent-state" data-busy="true">Coordinating</span></div>
+                    <p class="agent-task">Assigns tasks and tracks the team status.</p>
+                  </div>
+                </div>
+                <div class="chat">
+                  <div class="bubble bubble-user">Draft the launch post, then review the Arabic copy.</div>
+                  <div class="bubble bubble-agent"><span class="bubble-tag">Codex</span> Added the new sections. Claude is reviewing the wording now.</div>
+                  <div class="bubble bubble-agent"><span class="bubble-tag">Claude</span> Reviewed the copy. Ready to publish when you approve.</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="how">
+      <div class="container">
+        <div class="section-head" data-center="true">
+          <span class="kicker">How it works</span>
+          <h2>Delegate a whole team in three steps.</h2>
+          <p class="section-lead">Labs Bot turns your current AI subscriptions into one team that works on your projects.</p>
+        </div>
+        <div class="steps">
+          <article class="step reveal">
+            <span class="step-number">01</span>
+            <h3>Install Labs Bot</h3>
+            <p>Install the desktop app on macOS, Windows, or Linux, and run it on your computer.</p>
+          </article>
+          <article class="step reveal">
+            <span class="step-number">02</span>
+            <h3>Connect your provider</h3>
+            <p>Use your ChatGPT, Claude, Gemini, or Grok plan, any ACP agent, an OpenAI-compatible endpoint, or a local model.</p>
+          </article>
+          <article class="step reveal">
+            <span class="step-number">03</span>
+            <h3>Start your team</h3>
+            <p>Describe the agent you want, share tasks with teammates and agents, and follow the result from your computer or phone.</p>
+          </article>
+        </div>
+        <ul class="provider-strip" aria-label="Supported providers">
+          <li>Codex</li>
+          <li>Claude Code</li>
+          <li>Gemini</li>
+          <li>Grok</li>
+          <li>OpenCode</li>
+          <li>Cursor</li>
+          <li>Cline</li>
+          <li>Muse Code</li>
+          <li>Mercury</li>
+          <li>Ollama</li>
+          <li>LM Studio</li>
+          <li>ACP</li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="section" id="features">
+      <div class="container">
+        <div class="section-head">
+          <span class="kicker">Features</span>
+          <h2>What Labs Bot does</h2>
+          <p class="section-lead">One app for a team of AI agents that run on your server or your computer, with the AI plan you already own.</p>
+        </div>
+        <div class="features-grid">
+          <article class="feature reveal">
+            <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg></span>
+            <h3>Agents that work as a team</h3>
+            <p>Each agent has its own name, instructions, and workspace. Agents send messages, hand off tasks, and share files.</p>
+          </article>
+          <article class="feature reveal">
+            <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 4 6v6c0 5 3.5 8.5 8 10 4.5-1.5 8-5 8-10V6l-8-4Z"/><path d="m9 12 2 2 4-4"/></svg></span>
+            <h3>Use your existing plan</h3>
+            <p>Run Codex, Claude Code, Gemini, Grok, OpenCode, Cursor, Cline, Muse Code, Pi, or Mercury. Add an ACP agent, Ollama, or LM Studio.</p>
+          </article>
+          <article class="feature reveal">
+            <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg></span>
+            <h3>Kept on your computer</h3>
+            <p>Workspaces, conversations, files, and browser data stay on the computer that runs Labs Bot, not on our servers.</p>
+          </article>
+          <article class="feature reveal">
+            <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span>
+            <h3>Multiplayer built in</h3>
+            <p>Invite your teammates to Labs Bot. People and AI agents cooperate in shared channels and work on the same projects.</p>
+          </article>
+          <article class="feature reveal">
+            <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M3 12h12M3 18h7"/><circle cx="18" cy="15" r="3"/><path d="m20.5 17.5 1.5 1.5"/></svg></span>
+            <h3>Clear workflows</h3>
+            <p>Combine agents, models, and approval steps in multi-step workflows. Reuse the process and update it when your work changes.</p>
+          </article>
+          <article class="feature reveal">
+            <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7V4h16v3M9 20h6M12 4v16"/></svg></span>
+            <h3>Switch providers, keep the agent</h3>
+            <p>The agent keeps its workspace and conversation across restarts and provider changes. When a plan reaches its limit, it can continue on a fallback model.</p>
+          </article>
+          <article class="feature reveal">
+            <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span>
+            <h3>Scheduled routines</h3>
+            <p>Morning briefings, weekly reports, and recurring reviews that run automatically on your computer or your team's server.</p>
+          </article>
+          <article class="feature reveal feature-wide">
+            <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M2 9h20M6 6h.01M9 6h.01"/><path d="m9 14 2 2 4-4"/></svg></span>
+            <h3>Built-in browser, phone, and web</h3>
+            <p>Agents drive a persistent embedded browser while you follow chats from your phone, browser, or Chrome extension. Channels include Slack, Telegram, Discord, WhatsApp, and more.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section ecosystem" id="ecosystem">
+      <div class="container">
+        <div class="ecosystem-panel">
+          <span class="kicker">Labs Ecosystem</span>
+          <h2>Under Labs, we build products that work together.</h2>
+          <p class="section-lead">Labs is the parent brand. It includes <strong>Labs Bot</strong> for AI agent teams and <strong>Shops</strong> for building Arabic online stores. Two products with one identity and one principle: strong technology, Arabic-first, and control over your data.</p>
+
+          <div class="ecosystem-grid">
+            <article class="product-card" data-current="true">
+              <div class="product-top">
+                <span class="product-name"><span class="product-glyph glyph-labs">L</span> Labs Bot</span>
+                <span class="product-badge">You are here</span>
+              </div>
+              <p>A local-first workspace that runs Codex, Claude, Gemini, Grok, and other AI agents as one team on your computer or your server.</p>
+              <div class="product-actions">
+                <a class="button button-primary button-small" href="#download">Start with Labs Bot</a>
+                <a class="button button-ghost button-small" href="#features">Features</a>
+              </div>
+            </article>
+
+            <article class="product-card">
+              <div class="product-top">
+                <span class="product-name"><span class="product-glyph glyph-shops">S</span> Shops</span>
+                <span class="product-badge">shops.sa</span>
+              </div>
+              <p>An Arabic e-commerce platform: your store, design, and orders in one place, with AI tools that ask before every change, plus products, stock, and local payment methods.</p>
+              <div class="product-actions">
+                <a class="button button-primary button-small" href="https://shops.sa/" target="_blank" rel="noopener">Visit shops.sa</a>
+                <a class="button button-ghost button-small" href="https://shops.sa/pricing" target="_blank" rel="noopener">Shops pricing</a>
+              </div>
+            </article>
+          </div>
+
+          <div class="ecosystem-notes">
+            <div class="ecosystem-note">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4L19 6"/></svg>
+              <span>One Labs identity across both products</span>
+            </div>
+            <div class="ecosystem-note">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4L19 6"/></svg>
+              <span>Direct links between labs.sa and shops.sa</span>
+            </div>
+            <div class="ecosystem-note">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4L19 6"/></svg>
+              <span>Arabic-first products, trusted locally</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="pricing">
+      <div class="container">
+        <div class="section-head">
+          <span class="kicker">Pricing</span>
+          <h2>Free for personal use.</h2>
+          <p class="section-lead">Every feature is included. You pay only your AI provider through the plan or API key you already have.</p>
+        </div>
+        <div class="pricing-grid">
+          <article class="plan">
+            <span class="plan-tag">Personal</span>
+            <h3>Free</h3>
+            <div class="plan-price">$0 <small>forever</small></div>
+            <ul class="plan-list">
+              <li><svg class="check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4L19 6"/></svg> Every feature</li>
+              <li><svg class="check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4L19 6"/></svg> Runs on your computer</li>
+              <li><svg class="check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4L19 6"/></svg> Uses the AI plans you pay for</li>
+              <li><svg class="check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4L19 6"/></svg> No hidden terms</li>
+            </ul>
+            <a class="button button-primary" href="#download">Download now</a>
+          </article>
+
+          <article class="plan" data-featured="true">
+            <span class="plan-tag">Teams and companies</span>
+            <h3>Labs Bot for Teams</h3>
+            <div class="plan-price">Managed <small>for your team</small></div>
+            <ul class="plan-list">
+              <li><svg class="check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4L19 6"/></svg> Managed servers that keep agents online</li>
+              <li><svg class="check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4L19 6"/></svg> Shared or personal environments</li>
+              <li><svg class="check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4L19 6"/></svg> Custom integrations with your systems</li>
+              <li><svg class="check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4L19 6"/></svg> Setup, rollout, and ongoing support</li>
+            </ul>
+            <a class="button button-primary" href="mailto:hello@labs.sa?subject=Labs%20Bot%20for%20Teams">Contact us</a>
+          </article>
+
+          <article class="plan">
+            <span class="plan-tag">Commercial use</span>
+            <h3>Commercial license</h3>
+            <div class="plan-price">Flexible <small>by use</small></div>
+            <ul class="plan-list">
+              <li><svg class="check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4L19 6"/></svg> For companies and official teams</li>
+              <li><svg class="check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4L19 6"/></svg> All features included</li>
+              <li><svg class="check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4L19 6"/></svg> Invoice or purchase order on request</li>
+              <li><svg class="check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4L19 6"/></svg> Personal use under PolyForm Noncommercial</li>
+            </ul>
+            <a class="button button-ghost" href="mailto:hello@labs.sa?subject=Labs%20Bot%20Commercial%20License">Request a license</a>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="download">
+      <div class="container">
+        <div class="cta-panel">
+          <div>
+            <span class="kicker">Get started</span>
+            <h2>Download Labs Bot today.</h2>
+            <p>Pick your platform. Run Codex, Claude, Gemini, Grok, OpenCode, or your own model from one app.</p>
+          </div>
+          <div class="hero-actions">
+            <a class="button button-primary" href="https://github.com/openbot-hub/openbot/releases/latest" target="_blank" rel="noopener">Latest release</a>
+            <a class="button button-ghost" href="#faq">Read the FAQ</a>
+          </div>
+        </div>
+
+        <div class="download-grid">
+          <a class="download-card" href="https://github.com/openbot-hub/openbot/releases/latest" target="_blank" rel="noopener">
+            <span class="download-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg></span>
+            <span class="download-copy"><strong>macOS</strong><span>macOS 13+ · Apple silicon and Intel</span></span>
+          </a>
+          <a class="download-card" href="https://github.com/openbot-hub/openbot/releases/latest" target="_blank" rel="noopener">
+            <span class="download-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg></span>
+            <span class="download-copy"><strong>Windows</strong><span>Windows 10+ · x64</span></span>
+          </a>
+          <a class="download-card" href="https://github.com/openbot-hub/openbot/releases/latest" target="_blank" rel="noopener">
+            <span class="download-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg></span>
+            <span class="download-copy"><strong>Linux</strong><span>AppImage · x64 or arm64</span></span>
+          </a>
+          <a class="download-card" href="https://apps.apple.com/us/app/openbot-run/id6807024266" target="_blank" rel="noopener">
+            <span class="download-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="12" height="20" rx="3"/><path d="M11 18h2"/></svg></span>
+            <span class="download-copy"><strong>iPhone</strong><span>App Store · follow your agents from your phone</span></span>
+          </a>
+          <a class="download-card" href="https://play.google.com/store/apps/details?id=run.openbot.mobile" target="_blank" rel="noopener">
+            <span class="download-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="12" height="20" rx="3"/><path d="M11 18h2"/></svg></span>
+            <span class="download-copy"><strong>Android</strong><span>Google Play · follow your agents from your phone</span></span>
+          </a>
+          <a class="download-card" href="https://github.com/openbot-hub/openbot/releases/latest" target="_blank" rel="noopener">
+            <span class="download-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16v16H4zM8 8h8M8 12h8M8 16h5"/></svg></span>
+            <span class="download-copy"><strong>All releases</strong><span>GitHub Releases</span></span>
+          </a>
+        </div>
+        <p class="download-note">Source code and releases are open on GitHub. License: PolyForm Noncommercial 1.0.0 for non-commercial use. Commercial use needs a license.</p>
+      </div>
+    </section>
+
+    <section class="section" id="faq">
+      <div class="container">
+        <div class="section-head" data-center="true">
+          <span class="kicker">FAQ</span>
+          <h2>Frequently asked questions</h2>
+          <p class="section-lead">Short answers about pricing, setup, providers, and your data.</p>
+        </div>
+        <div class="faq-list">
+          <details class="faq-item">
+            <summary>Is Labs Bot free?</summary>
+            <div class="faq-answer">Yes, for personal and other non-commercial use. Labs Bot costs $0, with no locked features. You pay only your AI provider through the plan or API key you already have. Commercial use needs a license.</div>
+          </details>
+          <details class="faq-item">
+            <summary>Can I use my ChatGPT or Claude plan?</summary>
+            <div class="faq-answer">Yes. Codex signs in with your ChatGPT plan, and Claude Code with your Claude plan. Gemini uses Google AI Pro or Ultra, and OpenCode provides free models that need no account.</div>
+          </details>
+          <details class="faq-item">
+            <summary>Which AI models can Labs Bot use?</summary>
+            <div class="faq-answer">Codex, Claude Code, Gemini, Grok, OpenCode, Cursor, Cline, Muse Code, Pi, and Mercury models. You can also run any agent that supports Agent Client Protocol, such as Goose or Qwen Code, connect any OpenAI-compatible endpoint, and use local models in Ollama or LM Studio.</div>
+          </details>
+          <details class="faq-item">
+            <summary>Where does my data go?</summary>
+            <div class="faq-answer">Workspaces, chats, attachments, and browser data stay on the computer that runs Labs Bot. Your chosen AI provider receives the requests your agents send to it, and pages opened by agents use the network.</div>
+          </details>
+          <details class="faq-item">
+            <summary>What happens when my plan reaches its limit?</summary>
+            <div class="faq-answer">The agent can move to a fallback model from another provider when its plan reaches the limit, or when its provider is busy or down. It keeps its conversation and workspace, and the chat shows a note about the switch.</div>
+          </details>
+          <details class="faq-item">
+            <summary>Which computers can run Labs Bot?</summary>
+            <div class="faq-answer">macOS 13 or later on Apple silicon or Intel, Windows 10 or later on x64, and Linux on x64 or arm64 as an AppImage.</div>
+          </details>
+          <details class="faq-item">
+            <summary>Is it safe to leave agents running on my computer?</summary>
+            <div class="faq-answer">Agents can read and change files, run commands, use the network, and control the embedded browser without asking every time. Give them only work you trust, and keep backups. You can set the permission level for each agent in Settings.</div>
+          </details>
+          <details class="faq-item">
+            <summary>What is the relation between Shops and Labs?</summary>
+            <div class="faq-answer">Shops is an Arabic e-commerce platform under the Labs family and runs at <a href="https://shops.sa/" target="_blank" rel="noopener">shops.sa</a>. Labs Bot and Shops are separate products that share an identity and a principle: strong local technology, an Arabic-first experience, and transparent data practices.</div>
+          </details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <a class="brand" href="/en/" aria-label="Labs">
+            <img class="brand-mark" src="/assets/labs-mark.svg" alt="" width="40" height="40">
+            <span class="brand-copy">
+              <span class="brand-name">Labs</span>
+              <span class="brand-sub">Labs Bot · Shops</span>
+            </span>
+          </a>
+          <p>We build Arabic products that work local-first: Labs Bot for AI agent teams, and Shops for Arabic online stores.</p>
+        </div>
+        <div class="footer-col">
+          <h4>Products</h4>
+          <ul>
+            <li><a href="/en/">Labs Bot</a></li>
+            <li><a href="https://shops.sa/" target="_blank" rel="noopener">Shops · shops.sa</a></li>
+            <li><a href="#pricing">Labs Bot pricing</a></li>
+            <li><a href="https://shops.sa/pricing" target="_blank" rel="noopener">Shops pricing</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Resources</h4>
+          <ul>
+            <li><a href="https://github.com/openbot-hub/openbot" target="_blank" rel="noopener">GitHub repository</a></li>
+            <li><a href="https://github.com/openbot-hub/openbot/releases" target="_blank" rel="noopener">Releases</a></li>
+            <li><a href="https://status.labs.sa" target="_blank" rel="noopener">Service status</a></li>
+            <li><a href="https://github.com/openbot-hub/openbot#readme" target="_blank" rel="noopener">Documentation</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Company</h4>
+          <ul>
+            <li><a href="mailto:hello@labs.sa">hello@labs.sa</a></li>
+            <li><a href="https://github.com/openbot-hub/openbot/blob/main/PRIVACY.md" target="_blank" rel="noopener">Privacy</a></li>
+            <li><a href="https://github.com/openbot-hub/openbot/blob/main/LICENSE" target="_blank" rel="noopener">License</a></li>
+            <li><a href="/" hreflang="ar">العربية</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>© 2026 Labs. All rights reserved.</span>
+        <span class="footer-family">Under the Labs family: <a href="https://shops.sa/" target="_blank" rel="noopener">Shops</a> · <a href="/en/">Labs Bot</a></span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="/main.js" defer></script>
+</body>
+</html>

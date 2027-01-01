@@ -1,0 +1,215 @@
+import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { answer, log, type RpcRecord, serveFakePi, write } from "../pi-agent";
+
+if (process.argv.includes("--version")) {
+  process.stdout.write("1.6.0\n");
+  process.exit(0);
+}
+
+const sessionArgument = process.argv.indexOf("--session");
+let sessionFile =
+  (sessionArgument < 0 ? undefined : process.argv[sessionArgument + 1]) ??
+  join(process.env.FAKE_DIR ?? process.cwd(), `pi-${process.pid}.jsonl`);
+let model = "fake/empty";
+const usage = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 };
+
+function assistant(content: RpcRecord[], stopReason = "stop", errorMessage?: string): void {
+  write({ type: "message_end", message: { role: "assistant", content, stopReason, errorMessage, usage } });
+}
+
+const BODY_REFUSALS: Record<string, string> = {
+  "UNREAD-BODY": "hiwork: failed to read request body (HTTP 400)",
+  "LARGE-BODY-400": '400: {"message":"Request body exceeds the maximum size of 8388608 bytes","code":400}',
+  "LARGE-BODY-413": '413: {"message":"Request body exceeds the maximum size of 8388608 bytes","code":413}',
+};
+
+function refuseBodyOnce(name: string): boolean {
+  const marker = join(process.env.FAKE_DIR ?? process.cwd(), `${name}-refused`);
+  if (existsSync(marker)) return false;
+  writeFileSync(marker, sessionFile);
+  assistant([], "error", BODY_REFUSALS[name]);
+  return true;
+}
+
+const TOO_LONG = "prompt is too long: 1204511 tokens > 1000000 maximum";
+const NO_ROOM = `400: ${JSON.stringify({
+  message: "Invalid 'max_output_tokens': integer below minimum value. Expected a value >= 16, but got 1 instead.",
+  type: "invalid_request_error",
+  param: "max_output_tokens",
+  code: "integer_below_min_value",
+})}`;
+
+function refuseTooLong(text: string, variant: string): boolean {
+  const marker = join(process.env.FAKE_DIR ?? process.cwd(), `too-long-refused-${variant}`);
+  const repeats = variant === "AGAIN";
+  if (!repeats && existsSync(marker)) return false;
+  if (!repeats) writeFileSync(marker, sessionFile);
+  if (!text.includes("Continue the unfinished task below.")) toolStep();
+  assistant([], "error", variant === "NO-ROOM" ? NO_ROOM : TOO_LONG);
+  return true;
+}
+
+const CUT_SUMMARY = "Summarization failed: generation hit the token cap and the summary is incomplete";
+
+function failCompaction(reason: "overflow" | "threshold", errorMessage: string): void {
+  write({ type: "compaction_start", reason });
+  write({ type: "compaction_end", reason, aborted: false, willRetry: false, errorMessage });
+}
+
+function fullSession(name: string): void {
+  const marker = join(process.env.FAKE_DIR ?? process.cwd(), `full-${name}`);
+  if (name !== "AGAIN" && existsSync(marker)) {
+    done();
+    return;
+  }
+  writeFileSync(marker, sessionFile);
+  if (name === "ANSWERED") done();
+  else {
+    if (name.startsWith("STEP")) toolStep();
+    assistant([], name.endsWith("STOPPED") ? "stop" : "length");
+  }
+  if (name.endsWith("BUSY"))
+    failCompaction("overflow", "Context overflow recovery failed: Summarization failed: 429 Provider returned error");
+  else if (name === "RETRIED")
+    failCompaction(
+      "overflow",
+      "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.",
+    );
+  else if (name === "STEPTRUNCATED")
+    failCompaction("overflow", "Truncated response recovery failed after one compact-and-retry attempt.");
+  else if (["STOPPED", "STEPSTOPPED", "ANSWERED"].includes(name))
+    failCompaction("threshold", `Auto-compaction failed: ${CUT_SUMMARY}`);
+  else failCompaction("overflow", `Context overflow recovery failed: ${CUT_SUMMARY}`);
+}
+
+const guardrailMarker = join(process.env.FAKE_DIR ?? process.cwd(), "guardrail-sessions");
+
+function guardrailError(text: string): string | null {
+  const sessions = existsSync(guardrailMarker) ? readFileSync(guardrailMarker, "utf8").split("\n") : [];
+  if (text.includes("GUARDRAIL-TRIGGER")) appendFileSync(guardrailMarker, `${sessionFile}\n`);
+  else if (!sessions.includes(sessionFile)) return null;
+  const body = { code: 403, message: "Request blocked: prompt injection patterns detected" };
+  return `403: ${JSON.stringify(text.includes("NO-PATTERNS") ? body : { ...body, metadata: { patterns: ["role_tag_injection"] } })}`;
+}
+
+const reactionSavedMarker = join(process.env.FAKE_DIR ?? process.cwd(), "reaction-saved");
+
+function reactOnly(toolName: string, note?: string, full = false): void {
+  if (!existsSync(reactionSavedMarker)) {
+    setTimeout(() => reactOnly(toolName, note, full), 10);
+    return;
+  }
+  rmSync(reactionSavedMarker);
+  const reaction = { emoji: "👍" };
+  toolStep(
+    toolName,
+    toolName.endsWith("__tool_call") ? { name: "openbot.react_to_user_message", arguments: reaction } : reaction,
+    note,
+  );
+  assistant([]);
+  if (full) failCompaction("overflow", `Context overflow recovery failed: ${CUT_SUMMARY}`);
+  write({ type: "agent_settled" });
+}
+
+function toolStep(toolName = "read", args: RpcRecord = { path: "notes.txt" }, note?: string): void {
+  const toolCallId = `call_${toolName}`;
+  const call = { type: "toolCall", id: toolCallId, name: toolName, arguments: args };
+  assistant(note === undefined ? [call] : [{ type: "text", text: note }, call], "toolUse");
+  write({ type: "tool_execution_start", toolCallId, toolName, args });
+  write({
+    type: "tool_execution_end",
+    toolCallId,
+    toolName,
+    args,
+    isError: false,
+    result: { content: [{ type: "text", text: "Read." }] },
+  });
+}
+
+function turn(text: string): void {
+  const reactionTool = /REACT-WITH (\S+)/u.exec(text)?.[1];
+  const answeredTool = /ANSWER-AFTER (\S+)/u.exec(text)?.[1];
+  const blocked = guardrailError(text);
+  const full = [...text.matchAll(/FULL-SESSION-([A-Z]+)/gu)].at(-1)?.[1];
+  const tooLong = [...text.matchAll(/TOO-LONG-(AFTER-STEP|AGAIN|NO-ROOM)/gu)].at(-1)?.[1];
+  const refusedBody = Object.keys(BODY_REFUSALS).find((name) => text.includes(name));
+  const refusal = [...text.matchAll(/REFUSAL-400 (\S+)/gu)].at(-1)?.[1];
+  if (refusal) assistant([], "error", Buffer.from(refusal, "base64url").toString());
+  else if (full) fullSession(full);
+  else if (blocked) assistant([], "error", blocked);
+  else if (tooLong) {
+    if (!refuseTooLong(text, tooLong)) done();
+  } else if (text.includes("OTHER-REFUSAL") && model !== "fake/backup")
+    assistant([], "error", '403: {"code":403,"message":"This model is not available in your region"}');
+  else if (text.includes("CONTENT-BLOCK") && model !== "fake/backup") assistant([], "error", "400 content-blocked");
+  else if (refusedBody) {
+    if (!refuseBodyOnce(refusedBody)) done();
+  } else if (text.includes("EMPTY-TURN")) assistant([]);
+  else if (text.includes("KEY-CAP"))
+    assistant([], "error", "402 Key limit exceeded (total limit). Manage it at https://openrouter.ai/settings/keys");
+  else if (text.includes("KEY-METADATA"))
+    assistant([], "error", '402 You can only afford 20 tokens. {"limit_source":"openrouter_key_limit"}');
+  else if (text.includes("TEMPORARY-BUDGET")) assistant([], "error", "402 openrouter_in_flight_budget");
+  else if (text.includes("UNKNOWN-BUDGET"))
+    assistant([], "error", "402 Payment Required. Check the key limit or account balance.");
+  else if (text.includes("REPLY-COST"))
+    assistant([], "error", "402 You requested up to 100 tokens, but can only afford 20");
+  else if (text.includes("REASONING-ONLY"))
+    assistant([{ type: "thinking", thinking: "The user wants a short greeting." }]);
+  else if (text.includes("STEP-THEN-EMPTY")) {
+    toolStep();
+    assistant([]);
+  } else if (reactionTool && !text.includes("Continue the unfinished task below.")) {
+    reactOnly(reactionTool, text.includes("NOTE-FIRST") ? "Enjoy your day." : undefined, text.includes("IN-FULL-CHAT"));
+    return;
+  } else if (answeredTool) {
+    toolStep(answeredTool, { query: "notes" });
+    done();
+  } else done();
+  write({ type: "agent_settled" });
+}
+
+function done(): void {
+  write({
+    type: "message_update",
+    assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "Done." },
+  });
+  assistant([{ type: "text", text: "Done." }]);
+}
+
+const handlers: Record<string, (command: RpcRecord) => void> = {
+  get_state: (command) => answer(command, { sessionFile, isStreaming: false, isCompacting: false }),
+  switch_session: (command) => {
+    sessionFile = String(command.sessionPath);
+    answer(command, { cancelled: false });
+  },
+  get_session_stats: (command) => answer(command, { tokens: { ...usage } }),
+  prompt: (command) => {
+    const text = String(command.message ?? "");
+    log({ event: "prompt", text, sessionFile, model });
+    if (text.startsWith("/")) {
+      answer(command, { disposition: "handled" });
+      return;
+    }
+    answer(command, { disposition: "started" });
+    turn(text);
+  },
+  abort: (command) => answer(command),
+  clear_queue: (command) => answer(command, { steering: [], followUp: [] }),
+  get_messages: (command) => answer(command, { messages: [] }),
+  get_available_models: (command) =>
+    answer(command, {
+      models: [
+        { provider: "openrouter", id: "fake/empty", name: "Fake empty", reasoning: true },
+        { provider: "openrouter", id: "fake/backup", name: "Fake backup", reasoning: true },
+      ],
+    }),
+  set_model: (command) => {
+    model = String(command.modelId);
+    answer(command, { provider: "openrouter", id: model });
+  },
+  set_thinking_level: (command) => answer(command),
+};
+
+serveFakePi(handlers);

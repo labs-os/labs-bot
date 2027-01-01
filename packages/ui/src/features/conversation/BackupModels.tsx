@@ -1,0 +1,680 @@
+import { ProviderLogo } from "@openbot/brand";
+import { agentProviderName, isKnownAgentProvider } from "@openbot/contracts/agent-providers";
+import {
+  AGENT_BACKUP_MODEL_LIMIT,
+  type AgentBackupModelChoice,
+  type AgentBackupModels,
+  type AgentModelChoice,
+  type AgentModelId,
+  type AgentProviderId,
+  type AgentReasoningEffort,
+  type AgentStatus,
+  agentBackupSwitchPercentChoices,
+  type ClientAgentModelOption,
+  type CustomAgentSummary,
+  type CustomProviderSummary,
+  DEFAULT_PROVIDER_ACCOUNT_ID,
+  type ProviderRuntimeStatus,
+  sameAgentModelChoice,
+} from "@openbot/contracts/ipc";
+import {
+  ArrowLeftRight,
+  Button,
+  Checkbox,
+  ChevronDown,
+  ChevronUp,
+  ErrorReference,
+  Gauge,
+  IconButton,
+  Plus,
+  SearchSelect,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+  Switch,
+  Text,
+  Trash2,
+} from "@openbot/ui";
+import { SettingsLinkGroup } from "@openbot/ui/components/SettingsPanel";
+import { errorReference } from "@openbot/user-errors";
+import { createMemo, createSignal, createUniqueId, For, Show } from "solid-js";
+import { ProviderModelPicker } from "../../components/ProviderModelPicker";
+import { findModelOption, providerAccountName } from "../../components/provider-accounts";
+import { currentText, useText } from "../../text";
+import { formatUsageReset } from "../account/account-usage-view";
+import { BackupModelsCopy, type BackupModelsCopyProps } from "./BackupModelsCopy";
+import { UiBlockCard } from "./ui-blocks/UiBlockCard";
+
+export type BackupModelState = "ready" | "limit" | "unavailable";
+
+export interface BackupModelOption {
+  key: string;
+  choice: AgentBackupModelChoice;
+  model: string;
+  account: string | null;
+  state: BackupModelState;
+  workspaceOnly?: boolean;
+}
+
+export interface BackupModelSource {
+  modelOptions: readonly ClientAgentModelOption[];
+  providers: AgentStatus["providers"];
+  limited?: ((choice: AgentModelChoice) => boolean) | undefined;
+  failed?: ((choice: AgentModelChoice) => boolean) | undefined;
+  workspaceOnly?: boolean | undefined;
+}
+
+function blockedByWorkspaceOnly(choice: AgentModelChoice, source: BackupModelSource): boolean {
+  return (
+    source.workspaceOnly === true &&
+    source.modelOptions.some((option) => option.provider === choice.provider && option.workspaceOnlyUnavailable)
+  );
+}
+
+export function backupModelOption(choice: AgentBackupModelChoice, source: BackupModelSource): BackupModelOption {
+  const accountId = choice.providerAccountId ?? DEFAULT_PROVIDER_ACCOUNT_ID;
+  const provider = source.providers?.find((status) => status.id === choice.provider);
+  const accounts = provider?.accounts;
+  const account = accounts?.find((candidate) => candidate.id === accountId);
+  const model =
+    source.modelOptions.find((option) => option.provider === choice.provider && option.id === choice.model) ??
+    account?.models?.find((option) => option.id === choice.model);
+  const workspaceOnly = blockedByWorkspaceOnly(choice, source);
+  const usable =
+    provider !== undefined &&
+    provider.off !== true &&
+    provider.state === "available" &&
+    model !== undefined &&
+    (accounts === undefined
+      ? accountId === DEFAULT_PROVIDER_ACCOUNT_ID
+      : account?.state === "connected" || (accountId === DEFAULT_PROVIDER_ACCOUNT_ID && account?.state === "error"));
+  return {
+    key: `${choice.provider}\u0000${accountId}\u0000${choice.model}`,
+    choice,
+    model: model?.name ?? choice.model,
+    account: accounts && accounts.length > 1 ? providerAccountName(currentText().t, accounts, accountId) : null,
+    state: !usable || workspaceOnly ? "unavailable" : source.limited?.(choice) ? "limit" : "ready",
+    ...(workspaceOnly ? { workspaceOnly } : {}),
+  };
+}
+
+export function backupModelOptions(
+  source: BackupModelSource,
+  exclude: readonly AgentModelChoice[],
+): BackupModelOption[] {
+  const option = (choice: AgentModelChoice) =>
+    exclude.some((other) => sameAgentModelChoice(other, choice)) ? [] : [backupModelOption(choice, source)];
+  const shared = source.modelOptions.flatMap((model) => {
+    if (model.listing === "kept") return [];
+    const modelProvider = model.provider;
+    if (!isKnownAgentProvider(modelProvider)) return [];
+    const provider = source.providers?.find((status) => status.id === modelProvider);
+    const accountIds = provider?.accounts
+      ?.filter((account) => !account.missingModels?.includes(model.id))
+      .map((account) => account.id) ?? [DEFAULT_PROVIDER_ACCOUNT_ID];
+    return accountIds.flatMap((accountId) =>
+      option({
+        provider: modelProvider,
+        model: model.id,
+        ...(accountId === DEFAULT_PROVIDER_ACCOUNT_ID ? {} : { providerAccountId: accountId }),
+      }),
+    );
+  });
+  const own = (source.providers ?? []).flatMap((provider) => {
+    const providerId = provider.id;
+    if (!isKnownAgentProvider(providerId)) return [];
+    return (provider.accounts ?? []).flatMap((account) =>
+      account.id === DEFAULT_PROVIDER_ACCOUNT_ID
+        ? []
+        : (account.models ?? [])
+            .filter(
+              (model) =>
+                !source.modelOptions.some((listed) => listed.provider === providerId && listed.id === model.id),
+            )
+            .flatMap((model) => option({ provider: providerId, model: model.id, providerAccountId: account.id })),
+    );
+  });
+  return [...shared, ...own];
+}
+
+function useOptionLabel() {
+  const { t } = useText();
+  return (option: BackupModelOption) => {
+    const model = t("agentSettings.backupModels.withProvider", {
+      model: option.model,
+      provider: agentProviderName(option.choice.provider),
+    });
+    return option.account ? t("agentSettings.backupModels.withAccount", { model, account: option.account }) : model;
+  };
+}
+
+function OptionLogo(props: { provider: AgentProviderId }) {
+  return (
+    <span class="backup-model-logo" aria-hidden="true">
+      <ProviderLogo provider={props.provider} />
+    </span>
+  );
+}
+
+function OptionContent(props: { option: BackupModelOption }) {
+  const label = useOptionLabel();
+  return (
+    <span class="backup-model-option">
+      <OptionLogo provider={props.option.choice.provider} />
+      {label(props.option)}
+    </span>
+  );
+}
+
+function move<T>(list: readonly T[], index: number, by: -1 | 1): T[] {
+  const item = list[index];
+  const other = index + by;
+  if (item === undefined || other < 0 || other >= list.length) return [...list];
+  const rest = list.filter((_, position) => position !== index);
+  return [...rest.slice(0, other), item, ...rest.slice(other)];
+}
+
+export interface BackupModelPicker {
+  agentStatus: AgentStatus;
+  modelOptions: ClientAgentModelOption[];
+  followedEffort: AgentReasoningEffort;
+  runtimeStatuses?: Partial<Record<AgentProviderId, ProviderRuntimeStatus>> | undefined;
+  customProviders?: readonly CustomProviderSummary[] | undefined;
+  customAgents?: readonly CustomAgentSummary[] | undefined;
+  workspaceOnly?: boolean | undefined;
+}
+
+export interface BackupModelsPageProps {
+  agentName: string;
+  ownModel: string;
+  own: AgentModelChoice;
+  value: AgentBackupModels | null;
+  source: BackupModelSource;
+  picker?: BackupModelPicker | undefined;
+  switchPercentEditable?: boolean | undefined;
+  copy?: Pick<BackupModelsCopyProps, "agentId" | "agents" | "calls"> | undefined;
+  onChange: (next: AgentBackupModels | null) => void;
+}
+
+function modelOption(choice: AgentModelChoice, picker: BackupModelPicker): ClientAgentModelOption | undefined {
+  return findModelOption(picker.modelOptions, picker.agentStatus.providers, choice.provider, choice.model);
+}
+
+function followedEffort(choice: AgentModelChoice, picker: BackupModelPicker): AgentReasoningEffort {
+  const model = modelOption(choice, picker);
+  if (!model || model.supportedReasoningEfforts.includes(picker.followedEffort)) return picker.followedEffort;
+  return model.defaultReasoningEffort;
+}
+
+function withEffort(
+  choice: AgentModelChoice,
+  effort: AgentReasoningEffort | undefined,
+  picker: BackupModelPicker,
+): AgentBackupModelChoice {
+  const { provider, model, providerAccountId } = choice;
+  const base = { provider, model, ...(providerAccountId === undefined ? {} : { providerAccountId }) };
+  const supported = modelOption(base, picker)?.supportedReasoningEfforts.includes(effort ?? picker.followedEffort);
+  return effort === undefined || supported === false || effort === followedEffort(base, picker)
+    ? base
+    : { ...base, reasoningEffort: effort };
+}
+
+function pickedChoice(
+  current: AgentModelChoice,
+  model: AgentModelId,
+  provider: AgentProviderId,
+  accountId: string | null | undefined,
+): AgentModelChoice {
+  const account =
+    accountId === undefined ? (provider === current.provider ? current.providerAccountId : undefined) : accountId;
+  return {
+    provider,
+    model,
+    ...(account === null || account === undefined || account === DEFAULT_PROVIDER_ACCOUNT_ID
+      ? {}
+      : { providerAccountId: account }),
+  };
+}
+
+const SWITCH_AT_LIMIT = 0;
+
+export function BackupModelsPage(props: BackupModelsPageProps) {
+  const { t, format } = useText();
+  const label = useOptionLabel();
+  const automatic = () => props.value?.automatic === true;
+  const order = () => props.value?.order ?? [];
+  const switchPercent = () => (automatic() ? props.value?.switchAtPercentLeft : undefined);
+  const switchPercentLabel = (percent: number) =>
+    percent === SWITCH_AT_LIMIT
+      ? t("agentSettings.backupModels.switchAtLimit")
+      : t("agentSettings.backupModels.switchAtPercent", { percent: format.percent(percent / 100) });
+  const introText = () => {
+    const names = { model: props.ownModel, name: props.agentName };
+    const percent = switchPercent();
+    if (percent !== undefined)
+      return t("agentSettings.backupModels.introLowUsage", { ...names, percent: format.percent(percent / 100) });
+    return t(automatic() ? "agentSettings.backupModels.introAutomatic" : "agentSettings.backupModels.intro", names);
+  };
+  const entries = () =>
+    order().map((choice) => {
+      const option = backupModelOption(choice, props.source);
+      return option.state === "ready" && props.source.failed?.(choice)
+        ? { ...option, state: "unavailable" as const }
+        : option;
+    });
+  const addable = () =>
+    backupModelOptions(props.source, [props.own, ...order()]).filter((option) => option.state !== "unavailable");
+  const save = (next: Partial<AgentBackupModels>) => {
+    const models = { automatic: automatic(), order: order(), ...props.value, ...next };
+    props.onChange(
+      models.automatic || models.order.length > 0
+        ? { ...models, order: models.order.map((choice) => ({ ...choice })) }
+        : null,
+    );
+  };
+  const saveSwitchPercent = (percent: number) =>
+    save({ switchAtPercentLeft: percent === SWITCH_AT_LIMIT ? undefined : percent });
+  const taken = (index: number, choice: AgentModelChoice) =>
+    sameAgentModelChoice(choice, props.own) ||
+    order().some((other, position) => position !== index && sameAgentModelChoice(other, choice));
+  const replace = (index: number, next: AgentBackupModelChoice) => {
+    const order = props.value?.order ?? [];
+    const current = order[index];
+    if (sameAgentModelChoice(next, props.own) && !(current && sameAgentModelChoice(current, props.own))) return;
+    save({
+      order: order.flatMap((choice, position) =>
+        position === index ? [next] : sameAgentModelChoice(choice, next) ? [] : [choice],
+      ),
+    });
+  };
+  return (
+    <div class="backup-models-page">
+      <Text as="p" variant="body-sm" tone="secondary" class="backup-models-intro">
+        {introText()}
+      </Text>
+      <SettingsLinkGroup inset class="agent-settings-runtime-rows">
+        <div class="agent-settings-switch-row">
+          <span class="settings-link-label">
+            <span class="settings-link-icon">
+              <ArrowLeftRight aria-hidden="true" />
+            </span>
+            {t("agentSettings.backupModels.ask")}
+          </span>
+          <Switch
+            size="sm"
+            aria-label={t("agentSettings.backupModels.ask")}
+            checked={!automatic()}
+            onChange={(ask) => save({ automatic: !ask })}
+          />
+        </div>
+        <Show when={props.switchPercentEditable && automatic()}>
+          <Select<number>
+            class="agent-settings-runtime-select"
+            options={[SWITCH_AT_LIMIT, ...agentBackupSwitchPercentChoices(switchPercent())]}
+            value={switchPercent() ?? SWITCH_AT_LIMIT}
+            onChange={(next) => {
+              if (next !== null && next !== (switchPercent() ?? SWITCH_AT_LIMIT)) saveSwitchPercent(next);
+            }}
+            itemComponent={(item) => <SelectItem item={item.item}>{switchPercentLabel(item.item.rawValue)}</SelectItem>}
+          >
+            <SelectTrigger class="agent-settings-runtime-row" aria-label={t("agentSettings.backupModels.switchAt")}>
+              <span class="settings-link-icon">
+                <Gauge aria-hidden="true" />
+              </span>
+              <span class="agent-settings-runtime-label">{t("agentSettings.backupModels.switchAt")}</span>
+              <SelectValue<number>>
+                {(state) => switchPercentLabel(state.selectedOption() ?? SWITCH_AT_LIMIT)}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectContent />
+          </Select>
+        </Show>
+      </SettingsLinkGroup>
+      <SettingsLinkGroup inset class="agent-settings-runtime-rows" title={t("agentSettings.backupModels.order")}>
+        <Show
+          when={entries().length > 0}
+          fallback={
+            <Text as="p" variant="body-sm" tone="muted" class="backup-models-empty">
+              {t("agentSettings.backupModels.empty", { name: props.agentName })}
+            </Text>
+          }
+        >
+          <ol class="backup-models-list" aria-label={t("agentSettings.backupModels.listLabel")}>
+            <For each={entries()} keyed={false}>
+              {(entry, index) => (
+                <li class="backup-models-row" data-state={entry().state} data-picker={props.picker ? "" : undefined}>
+                  <span class="backup-models-number" aria-hidden="true">
+                    {index + 1}
+                  </span>
+                  <Show when={!props.picker}>
+                    <OptionLogo provider={entry().choice.provider} />
+                  </Show>
+                  <span class="backup-models-text">
+                    <Show when={props.picker} fallback={<span class="backup-models-name">{label(entry())}</span>}>
+                      {(picker) => (
+                        <ProviderModelPicker
+                          portalClass="backup-model-popover"
+                          variant="field"
+                          ariaLabel={t("agentSettings.backupModels.position", { position: index + 1 })}
+                          provider={entry().choice.provider}
+                          value={entry().choice.model}
+                          agentStatus={picker().agentStatus}
+                          modelOptions={picker().modelOptions}
+                          runtimeStatuses={picker().runtimeStatuses}
+                          customProviders={picker().customProviders}
+                          customAgents={picker().customAgents}
+                          workspaceOnly={picker().workspaceOnly}
+                          excludes={(model, provider, accountId) =>
+                            taken(index, pickedChoice(entry().choice, model, provider, accountId))
+                          }
+                          accountChoice
+                          providerAccountId={entry().choice.providerAccountId ?? DEFAULT_PROVIDER_ACCOUNT_ID}
+                          reasoningEffort={entry().choice.reasoningEffort ?? followedEffort(entry().choice, picker())}
+                          onReasoningEffortChange={(effort) =>
+                            replace(index, withEffort(entry().choice, effort, picker()))
+                          }
+                          onChange={(model, provider, accountId, effort) =>
+                            replace(
+                              index,
+                              withEffort(
+                                pickedChoice(entry().choice, model, provider, accountId),
+                                effort ?? entry().choice.reasoningEffort,
+                                picker(),
+                              ),
+                            )
+                          }
+                        />
+                      )}
+                    </Show>
+                    <Show when={entry().state !== "ready"}>
+                      <span class="backup-models-state">
+                        {t(
+                          entry().state === "limit"
+                            ? "agentSettings.backupModels.limited"
+                            : entry().workspaceOnly
+                              ? "agentSettings.backupModels.workspaceOnly"
+                              : "agentSettings.backupModels.unavailable",
+                        )}
+                      </span>
+                    </Show>
+                  </span>
+                  <span class="backup-models-actions">
+                    <IconButton
+                      variant="ghost"
+                      size="icon-xs"
+                      label={t("agentSettings.backupModels.moveUp", { model: label(entry()) })}
+                      disabled={index === 0}
+                      onClick={() => save({ order: move(order(), index, -1) })}
+                    >
+                      <ChevronUp />
+                    </IconButton>
+                    <IconButton
+                      variant="ghost"
+                      size="icon-xs"
+                      label={t("agentSettings.backupModels.moveDown", { model: label(entry()) })}
+                      disabled={index === entries().length - 1}
+                      onClick={() => save({ order: move(order(), index, 1) })}
+                    >
+                      <ChevronDown />
+                    </IconButton>
+                    <IconButton
+                      variant="ghost"
+                      size="icon-xs"
+                      label={t("agentSettings.backupModels.remove", { model: label(entry()) })}
+                      onClick={() =>
+                        save({
+                          order: order().filter((_, position) => position !== index),
+                        })
+                      }
+                    >
+                      <Trash2 />
+                    </IconButton>
+                  </span>
+                </li>
+              )}
+            </For>
+          </ol>
+        </Show>
+        <Show when={order().length < AGENT_BACKUP_MODEL_LIMIT && addable().length > 0}>
+          <SearchSelect<BackupModelOption>
+            class="agent-settings-runtime-row"
+            aria-label={t("agentSettings.backupModels.add")}
+            options={addable()}
+            value={null}
+            optionValue={(option) => option.key}
+            label={label}
+            optionTextValue={(option) => `${label(option)} ${option.choice.model}`}
+            itemContent={(option) => <OptionContent option={option} />}
+            onChange={(option) => save({ order: [...order(), option.choice] })}
+          >
+            <span class="settings-link-icon">
+              <Plus aria-hidden="true" />
+            </span>
+            <span class="agent-settings-runtime-label">{t("agentSettings.backupModels.add")}</span>
+          </SearchSelect>
+        </Show>
+      </SettingsLinkGroup>
+      <Text as="p" class="agent-settings-runtime-note" variant="caption" tone="muted">
+        {t("agentSettings.backupModels.note", { model: props.ownModel, name: props.agentName })}
+      </Text>
+      <Show when={props.copy}>
+        {(copy) => (
+          <Show when={props.value}>
+            {(value) => (
+              <BackupModelsCopy
+                {...copy()}
+                agentName={props.agentName}
+                own={props.own}
+                ownModel={props.ownModel}
+                value={value()}
+              />
+            )}
+          </Show>
+        )}
+      </Show>
+    </div>
+  );
+}
+
+export interface UsageLimitAskCardProps {
+  provider: AgentProviderId;
+  model?: string | undefined;
+  agentName?: string | undefined;
+  resetsAt: number | null;
+  options: readonly BackupModelOption[];
+  rememberable: boolean;
+  workspaceOnlyNote?: boolean | undefined;
+  onSend: (option: BackupModelOption, remember: boolean) => Promise<void>;
+  onConnect?: ((trigger: HTMLElement) => void) | undefined;
+  onWait: () => void | Promise<void>;
+}
+
+export function UsageLimitAskCard(props: UsageLimitAskCardProps) {
+  const { t, format, errorMessage } = useText();
+  const label = useOptionLabel();
+  const rememberId = createUniqueId();
+  const [choice, setChoice] = createSignal<BackupModelOption>();
+  const options = createMemo(() => [...props.options], { equals: sameOptions });
+  const picked = () => {
+    const current = choice();
+    return (current && options().find((option) => option.key === current.key)) ?? options()[0];
+  };
+  const [remember, setRemember] = createSignal(false);
+  const [sending, setSending] = createSignal(false);
+  const [failure, setFailure] = createSignal<{ message: string; reference: string | null } | null>(null);
+  const body = () => {
+    const reset = formatUsageReset(props.resetsAt, { t, format });
+    const name = props.agentName;
+    if (name)
+      return reset
+        ? t("chat.usageLimit.channelBodyReset", { name, reset })
+        : t("chat.usageLimit.channelBody", { name });
+    if (props.onConnect)
+      return reset ? t("chat.usageLimit.connectBodyReset", { reset }) : t("chat.usageLimit.connectBody");
+    return reset ? t("chat.usageLimit.bodyReset", { reset }) : t("chat.usageLimit.body");
+  };
+  async function send(option: BackupModelOption): Promise<void> {
+    setFailure(null);
+    setSending(true);
+    try {
+      await props.onSend(option, props.rememberable && remember());
+    } catch (error) {
+      setFailure({ message: errorMessage(error, t("chat.usageLimit.failed")), reference: errorReference(error) });
+    } finally {
+      setSending(false);
+    }
+  }
+  async function wait(): Promise<void> {
+    setFailure(null);
+    try {
+      await props.onWait();
+    } catch (error) {
+      setFailure({
+        message: errorMessage(error, t("error.backend.windowTemporarilyUnavailable")),
+        reference: errorReference(error),
+      });
+    }
+  }
+  return (
+    <UiBlockCard
+      class="usage-limit-ask-card"
+      status="pending"
+      icon={<Gauge />}
+      title={
+        props.model
+          ? t("chat.usageLimit.modelTitle", { model: props.model })
+          : t("chat.usageLimit.title", { provider: agentProviderName(props.provider) })
+      }
+      subtitle={body()}
+      busy={sending()}
+      waiting
+      waitingLabel={t("chat.usageLimit.onHold")}
+      actions={
+        <>
+          <Button type="button" variant="ghost" size="sm" disabled={sending()} onClick={() => void wait()}>
+            {t("chat.usageLimit.wait")}
+          </Button>
+          <Show when={props.onConnect}>
+            {(connect) => (
+              <Button type="button" size="sm" onClick={(event) => connect()(event.currentTarget)}>
+                {t("chat.usageLimit.connect")}
+              </Button>
+            )}
+          </Show>
+          <Show when={picked()}>
+            {(option) => (
+              <Button type="button" size="sm" disabled={sending()} onClick={() => void send(option())}>
+                {t("chat.usageLimit.send", { model: option().model })}
+              </Button>
+            )}
+          </Show>
+        </>
+      }
+    >
+      <Show when={props.workspaceOnlyNote}>
+        <Text as="p" variant="body-sm" tone="secondary">
+          {t("chat.usageLimit.workspaceOnly")}
+        </Text>
+      </Show>
+      <Show when={props.options.length > 0}>
+        <div class="ui-block-select">
+          <SearchSelect<BackupModelOption>
+            aria-label={t("chat.usageLimit.sendTo")}
+            size="sm"
+            placement="bottom-start"
+            options={options()}
+            value={picked() ?? null}
+            optionValue={(option) => option.key}
+            label={label}
+            optionTextValue={(option) => `${label(option)} ${option.choice.model}`}
+            itemContent={(option) => <OptionContent option={option} />}
+            disabled={sending()}
+            onChange={setChoice}
+          >
+            <span class="ui-select-value" data-slot="select-value">
+              <Show when={picked()}>{(option) => <OptionContent option={option()} />}</Show>
+            </span>
+          </SearchSelect>
+        </div>
+      </Show>
+      <Show when={props.rememberable && props.options.length > 0}>
+        <label class="usage-limit-ask-remember" for={rememberId}>
+          <Checkbox
+            id={rememberId}
+            checked={remember()}
+            disabled={sending()}
+            onChange={(event) => setRemember(event.currentTarget.checked)}
+          />
+          {t("chat.usageLimit.remember")}
+        </label>
+      </Show>
+      <Show when={failure()}>
+        {(details) => (
+          <p class="usage-limit-ask-error" role="alert">
+            {details().message}
+            <ErrorReference reference={details().reference} />
+          </p>
+        )}
+      </Show>
+    </UiBlockCard>
+  );
+}
+
+function sameOptions(previous: readonly BackupModelOption[], next: readonly BackupModelOption[]): boolean {
+  return (
+    previous.length === next.length &&
+    previous.every((option, index) => {
+      const other = next[index];
+      return (
+        other !== undefined &&
+        option.key === other.key &&
+        option.choice.providerAccountId === other.choice.providerAccountId &&
+        option.choice.reasoningEffort === other.choice.reasoningEffort &&
+        option.model === other.model &&
+        option.account === other.account &&
+        option.state === other.state &&
+        option.workspaceOnly === other.workspaceOnly
+      );
+    })
+  );
+}
+
+export function backupsSkippedForWorkspaceOnly(
+  own: AgentModelChoice,
+  backupModels: AgentBackupModels | undefined,
+  source: BackupModelSource,
+): boolean {
+  const saved = (backupModels?.order ?? [])
+    .filter((choice) => !sameAgentModelChoice(choice, own))
+    .map((choice) => backupModelOption(choice, source));
+  return (
+    saved.some((option) => option.workspaceOnly) &&
+    saved.every((option) => option.workspaceOnly || option.state === "limit")
+  );
+}
+
+export function usageLimitAskOptions(
+  own: AgentModelChoice,
+  backupModels: AgentBackupModels | undefined,
+  source: BackupModelSource,
+): BackupModelOption[] {
+  const saved = (backupModels?.order ?? []).filter((choice) => !sameAgentModelChoice(choice, own));
+  return [
+    ...saved.map((choice) => backupModelOption(choice, source)),
+    ...backupModelOptions(source, [own, ...saved]),
+  ].filter((option) => option.state === "ready");
+}
+
+export function rememberedBackupModels(
+  choice: AgentModelChoice,
+  backupModels: AgentBackupModels | undefined,
+): AgentBackupModels {
+  const rest = (backupModels?.order ?? []).filter((other) => !sameAgentModelChoice(other, choice));
+  return {
+    ...backupModels,
+    automatic: true,
+    order: [choice, ...rest].slice(0, AGENT_BACKUP_MODEL_LIMIT).map((other) => ({ ...other })),
+  };
+}

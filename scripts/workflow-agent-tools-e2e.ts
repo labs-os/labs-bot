@@ -1,0 +1,1651 @@
+import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import type { AgentProviderId } from "@openbot/contracts/agent-providers";
+import { INPUT_LIMITS } from "@openbot/contracts/input-limits";
+import { Effect, JsonSchema, Result, Schema, SchemaRepresentation } from "effect";
+import { z } from "zod";
+import { openBotTool } from "../src/backend/agent/thread-items";
+import {
+  claudeBridgedToolName,
+  deferredCallArgumentsError,
+  discoverTools,
+  resolveDeferredTool,
+  visibleDynamicTools,
+} from "../src/backend/agent/tool-catalog";
+import { runCauseEffect } from "../src/backend/effect-boundary";
+import { OpenBotDatabase } from "../src/backend/openbot-database";
+import { PI_OPENBOT_TOOL_PREFIX } from "../src/backend/pi-mcp-names";
+import type { DynamicToolCallParams } from "../src/backend/protocol";
+import type { WorkflowEmailAccess } from "../src/backend/workflows/workflow-email-checks";
+import type { WorkflowGitHubAccess } from "../src/backend/workflows/workflow-github-api";
+import { WorkflowGitHubStore } from "../src/backend/workflows/workflow-github-store";
+import { WorkflowRunStore } from "../src/backend/workflows/workflow-run-store";
+import { WorkflowStore } from "../src/backend/workflows/workflow-store";
+import { handleWorkflowTool, type WorkflowOp } from "../src/backend/workflows/workflow-tools";
+import { workflowScheduleDueAt } from "../src/backend/workflows/workflow-triggers";
+import { createWorkflows, type WorkflowsHandle } from "../src/backend/workflows/workflows";
+import { makeCheck } from "./e2e-report";
+
+const OUT = resolve(import.meta.dirname, "../.openbot-build/workflow-agent-tools-e2e");
+const WAIT_MS = 5_000;
+const AGENTS = new Set(["agent-research"]);
+const TITLE_ANSWER = "A red bicycle at dawn";
+const DEFAULT_MODEL = "model-default";
+const NOT_OFFERED_MODEL = "model-not-offered";
+const LOOP_RULE = "The title needs one more pass.";
+const CALLER = "agent-builder";
+const REQUESTER_TIMEZONE = "Europe/Warsaw";
+
+function toolCallSchema(provider: AgentProviderId) {
+  const tools = visibleDynamicTools(provider).find((namespace) => namespace.name === "openbot")?.tools ?? [];
+  const inputSchema = tools.find((tool) => tool.name === "tool_call")?.inputSchema;
+  assert.ok(inputSchema, `${provider} has no tool_call`);
+  return inputSchema;
+}
+
+const freeFormArguments = z.object({
+  properties: z.object({ arguments: z.object({ additionalProperties: z.literal(true) }) }),
+});
+
+function strictClientRefusal(provider: "acp" | "opencode" | "kimi", input: unknown): string | null {
+  const document = JsonSchema.fromSchemaDraft07(toolCallSchema(provider));
+  const codec = Schema.make<Schema.Codec<unknown>>(SchemaRepresentation.fromJsonSchemaDocument(document).ast);
+  const decoded = Schema.decodeUnknownResult(codec)(input, { errors: "all" });
+  return Result.isSuccess(decoded) ? null : String(decoded.failure);
+}
+
+const created = z.object({ workflowId: z.string(), ids: z.record(z.string(), z.string()) });
+const workflowRead = z.object({
+  title: z.string(),
+  nodes: z.array(
+    z.object({
+      id: z.string(),
+      kind: z.string(),
+      fields: z.record(z.string(), z.unknown()),
+      at: z.unknown().optional(),
+    }),
+  ),
+  edges: z.array(
+    z.object({ from: z.string(), to: z.string(), branch: z.string().optional(), type: z.string().optional() }),
+  ),
+});
+const point = z.object({ x: z.number(), y: z.number() });
+const laidOut = z.object({
+  nodes: z.array(
+    z.object({
+      id: z.string(),
+      kind: z.string(),
+      at: point,
+      size: z.object({ width: z.number(), height: z.number() }),
+    }),
+  ),
+  edges: z.array(z.object({ from: z.string(), to: z.string() })),
+});
+const runStarted = z.object({ runId: z.string() });
+const runList = z.object({ runs: z.array(z.object({})) });
+const stepStarted = z.object({ stepId: z.string(), status: z.string() });
+const stepList = z.object({
+  steps: z
+    .array(
+      z.object({
+        stepId: z.string(),
+        nodeId: z.string(),
+        status: z.string(),
+        output: z.string().optional(),
+        settings: z.record(z.string(), z.unknown()).optional(),
+        inputs: z.array(z.object({ from: z.string(), type: z.string(), stepId: z.string().optional() })).optional(),
+      }),
+    )
+    .optional(),
+});
+const runRead = z.object({
+  steps: z.array(
+    z.object({
+      nodeId: z.string(),
+      status: z.string(),
+      kind: z.string().optional(),
+      label: z.string().optional(),
+      output: z.string().optional(),
+    }),
+  ),
+});
+
+interface Report {
+  checks: string[];
+  bytes: Record<string, number>;
+  changed: string[];
+  passed: boolean;
+  failure?: string;
+}
+
+const report: Report = { checks: [], bytes: {}, changed: [], passed: false };
+const check = makeCheck(report.checks);
+
+const params = (tool: string, args: unknown): DynamicToolCallParams => ({
+  threadId: "thread-e2e",
+  turnId: "turn-e2e",
+  callId: crypto.randomUUID(),
+  namespace: "openbot",
+  tool,
+  arguments: args,
+});
+
+const directory = await mkdtemp(join(tmpdir(), "openbot-workflow-agent-tools-"));
+const database = new OpenBotDatabase(directory);
+let workflows: WorkflowsHandle | null = null;
+
+const handoffs: string[] = [];
+
+const accessAsked: string[][] = [];
+let accessAnswer: WorkflowGitHubAccess | null = null;
+
+const deleteAsked: string[] = [];
+let deleteAnswer = true;
+const confirmDelete = (title: string) =>
+  Effect.sync(() => {
+    deleteAsked.push(title);
+    return deleteAnswer;
+  });
+
+const COLUMN_GAP = 120;
+const ROW_GAP = 64;
+
+async function layoutProblems(label: string, workflowId: string) {
+  const graph = laidOut.parse((await call(label, "read_workflow", { workflowId, layout: true })).value);
+  const byId = new Map(graph.nodes.map((node) => [node.id, node]));
+  const problems: string[] = [];
+  for (const edge of graph.edges) {
+    const from = byId.get(edge.from);
+    const to = byId.get(edge.to);
+    if (from && to && to.at.x < from.at.x + from.size.width + COLUMN_GAP)
+      problems.push(`no room for ${from.kind} > ${to.kind}`);
+  }
+  graph.nodes.forEach((a, index) => {
+    for (const b of graph.nodes.slice(index + 1)) {
+      const apart =
+        a.at.x + a.size.width + COLUMN_GAP <= b.at.x ||
+        b.at.x + b.size.width + COLUMN_GAP <= a.at.x ||
+        a.at.y + a.size.height + ROW_GAP <= b.at.y ||
+        b.at.y + b.size.height + ROW_GAP <= a.at.y;
+      if (!apart) problems.push(`${a.kind} crowds ${b.kind}`);
+    }
+  });
+  return { problems, nodes: byId };
+}
+
+let calls = 0;
+let loopChecks = 0;
+
+async function call(
+  label: string,
+  name: string,
+  args: unknown,
+  callKey = `call-${++calls}`,
+  email: WorkflowEmailAccess | null = null,
+): Promise<{ ok: boolean; value: unknown }> {
+  assert.ok(workflows);
+  const resolved = resolveDeferredTool(params("tool_call", { name: `openbot.${name}`, arguments: args }), "codex");
+  assert.ok(resolved, `tool_call refused openbot.${name}`);
+  const response = await runCauseEffect(
+    handleWorkflowTool(
+      resolved.tool,
+      resolved.arguments,
+      workflows,
+      CALLER,
+      callKey,
+      AGENTS,
+      REQUESTER_TIMEZONE,
+      confirmDelete,
+      null,
+      undefined,
+      undefined,
+      email,
+    ),
+  );
+  assert.ok(response, `no handler for ${name}`);
+  const item = response.contentItems[0];
+  assert.ok(item && item.type === "inputText");
+  report.bytes[label] = Buffer.byteLength(item.text);
+  return { ok: response.success, value: JSON.parse(item.text) };
+}
+
+try {
+  await Effect.runPromise(database.initialize());
+  workflows = await Effect.runPromise(
+    createWorkflows({
+      store: new WorkflowStore({ database, nextDueAt: workflowScheduleDueAt(() => "UTC") }),
+      runs: new WorkflowRunStore({ database }),
+      github: new WorkflowGitHubStore({ database }),
+      githubApp: () => null,
+      githubAccess: (repositories) =>
+        Effect.sync(() => {
+          accessAsked.push([...repositories]);
+          return accessAnswer;
+        }),
+      delivery: () => ({ status: "running", turnId: null, error: null }),
+      turnAnswer: () => null,
+      sendHandoff: (handoff) =>
+        Effect.sync(() => {
+          handoffs.push(handoff.text);
+          return `delivery-${crypto.randomUUID()}`;
+        }),
+      stopDelivery: () => Effect.void,
+      generateText: (request) =>
+        request.prompt.includes("Write a title")
+          ? Effect.succeed(TITLE_ANSWER)
+          : request.prompt.includes(LOOP_RULE)
+            ? Effect.sync(() => (loopChecks++ === 0 ? "yes" : "no"))
+            : Effect.fail({ message: "Only the title step runs a model in this test." }),
+      chooseTextModel: ({ provider, model, effort }) =>
+        Effect.succeed({
+          provider: provider ?? "codex",
+          model: model && model !== NOT_OFFERED_MODEL ? model : DEFAULT_MODEL,
+          effort: effort ?? "medium",
+        }),
+      generateMedia: () => Effect.fail({ message: "No media step makes a file in this test." }),
+      notify: () => {},
+      connectionOn: () => false,
+      post: () => Effect.die(new Error("No output step runs in this test.")),
+      changed: (workflowId, agentId) => report.changed.push(agentId ? `${workflowId} by ${agentId}` : workflowId),
+      rearm: () => {},
+      timezone: () => "UTC",
+    }),
+  );
+
+  const search = discoverTools(params("tool_search", { query: "create workflow routine with approval" }), "codex");
+  report.bytes.search = Buffer.byteLength(JSON.stringify(search));
+  const ready = search.tools.filter((tool) => "inputSchema" in tool).map((tool) => tool.name);
+  check(
+    "a workflow search gives all 6 workflow tools with schemas, and the guidance",
+    ready.filter((name) => name.includes("workflow") && !name.endsWith(".workflow_answer")).length === 6 &&
+      (search.guidance ?? []).some((text) => text.includes("Fields by kind")),
+    search,
+  );
+  check(
+    "a workflow search loads no other schema or guidance",
+    ready.every((name) => name.includes("workflow")) &&
+      !(search.guidance ?? []).some((text) => text.includes("Manage scheduled work")),
+    { ready, guidance: search.guidance },
+  );
+  const canvas = discoverTools(params("tool_search", { query: "create a canvas" }), "claude");
+  check(
+    "a canvas search gives all 6 workflow tools with schemas",
+    canvas.tools.filter(
+      (tool) => tool.name.includes("workflow") && !tool.name.endsWith(".workflow_answer") && "inputSchema" in tool,
+    ).length === 6,
+    canvas.tools.map((tool) => tool.name),
+  );
+  const otherReady = ["click canvas", "connect routine agents canvas"].flatMap((query) =>
+    discoverTools(params("tool_search", { query }), "claude")
+      .tools.filter((tool) => "inputSchema" in tool)
+      .map((tool) => tool.name),
+  );
+  check(
+    "a canvas search keeps the browser and routine schemas that it finds",
+    ["openbot_browser.click", "openbot.connect_routine_agents", "openbot.edit_workflow"].every((name) =>
+      otherReady.includes(name),
+    ),
+    otherReady,
+  );
+  const mixed = discoverTools(params("tool_search", { queries: ["workflow", "openbot_browser.snapshot"] }), "codex");
+  check(
+    "a workflow search keeps the schema of a tool that another query names exactly",
+    mixed.tools.some((tool) => tool.name === "openbot_browser.snapshot" && "inputSchema" in tool),
+    mixed.tools.map((tool) => tool.name),
+  );
+  check(
+    "a workflow search says to run the tools with tool_call, and has no browser note",
+    search.call?.includes("tool_call") === true && !("note" in search),
+    search,
+  );
+  const discovered = (tool: "tool_search" | "tool_describe", args: Parameters<typeof params>[1]) => {
+    try {
+      return discoverTools(params(tool, args), "acp").tools.map(({ name }) => name);
+    } catch {
+      return null;
+    }
+  };
+  const asked = "openbot.list_workflows";
+  const blankFields = [
+    ...["", " ", null, [], [""]].map((queries) => discovered("tool_search", { query: asked, queries })),
+    ...["", " ", null].map((query) => discovered("tool_search", { query, queries: [asked], limit: 5 })),
+    ...["", null, [], [""]].map((names) => discovered("tool_describe", { name: asked, names })),
+    ...["", null].map((blank) => discovered("tool_describe", { name: blank, names: [asked] })),
+  ];
+  check(
+    "a tool search or description ignores the blank field that a strict model must send (#43059)",
+    blankFields.every((names) => names?.[0] === asked),
+    blankFields,
+  );
+  const nothingAsked = [
+    discovered("tool_search", {}),
+    discovered("tool_search", { query: "", queries: [] }),
+    discovered("tool_describe", { name: " ", names: [""] }),
+  ];
+  check(
+    "a tool search or description with only blank fields is refused",
+    nothingAsked.every((names) => names === null),
+    nothingAsked,
+  );
+  const alias = resolveDeferredTool(params("tool_call", { tool: "openbot.list_workflows", arguments: {} }), "codex");
+  check("tool_call accepts the qualified name as tool", alias?.tool === "list_workflows", alias);
+  const bareNameCall = { name: "messaging_post", tool: "openbot.messaging_post", arguments: { text: "Hi" } };
+  const bareNameReadings = {
+    runs: resolveDeferredTool(params("tool_call", bareNameCall), "pi")?.tool,
+    pi: openBotTool({
+      id: "pi-call",
+      type: "dynamicToolCall",
+      tool: `${PI_OPENBOT_TOOL_PREFIX}tool_call`,
+      arguments: bareNameCall,
+    }),
+    acp: openBotTool({
+      id: "acp-call",
+      type: "toolCall",
+      toolKind: "other",
+      name: "Run mcp_openbot_tool_call",
+      arguments: bareNameCall,
+    }),
+    claude: claudeBridgedToolName("mcp__openbot__tool_call", bareNameCall).replace("mcp__openbot__", ""),
+  };
+  check(
+    "tool_call runs the qualified tool when name is a bare name, and each agent's step names that tool",
+    Object.values(bareNameReadings).every((tool) => tool === "messaging_post"),
+    bareNameReadings,
+  );
+  const mcpName = resolveDeferredTool(params("tool_call", { name: "mcp__openbot__list_workflows" }), "acp");
+  check(
+    "tool_call accepts an MCP tool name and no arguments",
+    mcpName?.tool === "list_workflows" && JSON.stringify(mcpName.arguments) === "{}",
+    mcpName,
+  );
+  for (const provider of ["acp", "opencode", "kimi"] as const) {
+    const refusal = strictClientRefusal(provider, { name: "openbot.read_agent" });
+    check(`a strict ${provider} client accepts a tool_call with only a name`, refusal === null, refusal);
+  }
+  for (const provider of ["pi", "opencode", "codex", "claude", "grok", "acp"] as const) {
+    const schema = toolCallSchema(provider);
+    check(
+      `the ${provider} tool_call schema says that arguments take any field`,
+      freeFormArguments.safeParse(schema).success,
+      schema,
+    );
+  }
+  const bareName = params("tool_call", { name: "list_workflows", arguments: {} });
+  const bareError = resolveDeferredTool(bareName, "acp") ? null : deferredCallArgumentsError(bareName, "acp");
+  check(
+    "tool_call names the catalog tool for a name without its namespace",
+    bareError?.includes("openbot.list_workflows") === true,
+    bareError,
+  );
+  const runsName = "openbot.read_workflow_runs";
+  const nested = resolveDeferredTool(
+    params("tool_call", { name: runsName, arguments: { name: runsName, arguments: { workflowId: "w1", limit: "2" } } }),
+    "antigravity",
+  );
+  check(
+    "tool_call uses the inner arguments of a repeated envelope with the same tool name",
+    nested?.tool === "read_workflow_runs" && JSON.stringify(nested.arguments) === '{"workflowId":"w1","limit":2}',
+    nested,
+  );
+  const nestedText = resolveDeferredTool(
+    params("tool_call", {
+      name: runsName,
+      arguments: JSON.stringify({ tool: "mcp__openbot__read_workflow_runs", arguments: '{"workflowId":"w1"}' }),
+    }),
+    "antigravity",
+  );
+  check(
+    "tool_call decodes a repeated envelope sent as text, also with its arguments as text",
+    JSON.stringify(nestedText?.arguments) === '{"workflowId":"w1"}',
+    nestedText,
+  );
+  const otherInner = { name: "openbot.list_workflows", arguments: { workflowId: "w1" } };
+  const otherName = resolveDeferredTool(params("tool_call", { name: runsName, arguments: otherInner }), "antigravity");
+  check(
+    "tool_call keeps an inner envelope with a different tool name as the arguments",
+    JSON.stringify(otherName?.arguments) === JSON.stringify(otherInner),
+    otherName,
+  );
+  const extraInner = { name: runsName, arguments: { workflowId: "w1" }, limit: 1 };
+  const extraKey = resolveDeferredTool(params("tool_call", { name: runsName, arguments: extraInner }), "antigravity");
+  check(
+    "tool_call keeps an inner object with more keys than name and arguments as the arguments",
+    JSON.stringify(extraKey?.arguments) === JSON.stringify(extraInner),
+    extraKey,
+  );
+
+  const helper = { name: "Helper", description: "Checks parallel calls.", initialMessage: "Hello." };
+  const helperWithCallKeys = { ...helper, toolSummary: "Agent creation", waitForPreviousTools: false };
+  const createHelper = params("tool_call", { name: "openbot.create_agent", arguments: helperWithCallKeys });
+  const geminiHelper = resolveDeferredTool(createHelper, "antigravity");
+  const claudeHelper = resolveDeferredTool(createHelper, "claude");
+  check(
+    "tool_call drops the Antigravity call keys that the tool does not declare, only for Antigravity",
+    JSON.stringify(geminiHelper?.arguments) === JSON.stringify(helper) &&
+      JSON.stringify(claudeHelper?.arguments) === JSON.stringify(helperWithCallKeys),
+    [geminiHelper, claudeHelper],
+  );
+
+  const built = await call("create", "edit_workflow", {
+    title: "Morning news",
+    ops: [
+      { op: "add", ref: "start", kind: "trigger", fields: { trigger: "manual", stepName: " Morning start " } },
+      {
+        op: "add",
+        ref: "news",
+        kind: "agent",
+        from: "start",
+        fields: { agentId: "agent-research", task: "Find the news." },
+      },
+      { op: "add", ref: "check", kind: "condition", from: "news", fields: { rule: "Is there news?" } },
+      { op: "add", ref: "quiet", kind: "output", from: "check", branch: "no", fields: { title: "No news" } },
+      { op: "add", ref: "tell", kind: "output", from: "check", branch: "yes" },
+      { op: "add", ref: "label", kind: "note", fields: { text: "Built by an agent" } },
+    ],
+  });
+  check("edit_workflow creates the workflow", built.ok, built.value);
+  const { workflowId, ids } = created.parse(built.value);
+  check("the result gives an id for each ref", Object.keys(ids).length === 6, ids);
+  check(
+    "the create, with its graph, is one change that names the agent that built it",
+    report.changed.filter((change) => change === `${workflowId} by ${CALLER}`).length === 1,
+    report.changed,
+  );
+
+  const read = await call("read", "read_workflow", { workflowId });
+  const graph = workflowRead.parse(read.value);
+  check("read_workflow has the 6 nodes and 4 edges", graph.nodes.length === 6 && graph.edges.length === 4, graph);
+  check(
+    "read_workflow gives the step name, trimmed",
+    graph.nodes.some((node) => node.id === ids.start && node.fields.stepName === "Morning start"),
+    graph,
+  );
+  const textBoolean = await call("read-layout-text", "read_workflow", { workflowId, layout: "true" });
+  check(
+    "tool_call gives a boolean sent as text its type",
+    laidOut.safeParse(textBoolean.value).success,
+    textBoolean.value,
+  );
+  const typed = resolveDeferredTool(
+    params("tool_call", {
+      name: "openbot.read_workflow_runs",
+      arguments: { workflowId: "12", runId: "true", limit: "1" },
+    }),
+    "codex",
+  );
+  check(
+    "tool_call keeps text where the schema takes text, and makes a number of an integer sent as text",
+    JSON.stringify(typed?.arguments) === JSON.stringify({ workflowId: "12", runId: "true", limit: 1 }),
+    typed?.arguments,
+  );
+  const untyped = resolveDeferredTool(
+    params("tool_call", { name: "openbot.read_workflow_runs", arguments: { workflowId, limit: "1.5", x: "2" } }),
+    "codex",
+  );
+  check(
+    "tool_call keeps text that is not an integer, and a key that the schema does not have",
+    JSON.stringify(untyped?.arguments) === JSON.stringify({ workflowId, limit: "1.5", x: "2" }),
+    untyped?.arguments,
+  );
+  check(
+    "the output gets the notify target, and the condition edge its branch",
+    graph.nodes.some((node) => node.id === ids.tell && node.fields.target === "notify") &&
+      graph.edges.some((edge) => edge.from === ids.check && edge.to === ids.tell && edge.branch === "yes"),
+    graph,
+  );
+  check(
+    "a read without layout has no positions",
+    graph.nodes.every((node) => node.at === undefined),
+    graph,
+  );
+
+  const stored = await runCauseEffect(workflows.get(workflowId));
+  const at = (id: string | undefined) => stored.graph.nodes.find((node) => node.id === id)?.at;
+  const start = at(ids.start);
+  const news = at(ids.news);
+  check(
+    "automatic layout puts a step right of the node before it",
+    start !== undefined && news !== undefined && news.x > start.x && news.y === start.y,
+    { start, news },
+  );
+  const points = stored.graph.nodes.map((node) => `${node.at.x},${node.at.y}`);
+  check("no two nodes share a position", new Set(points).size === points.length, points);
+  const fresh = await layoutProblems("read-layout-new", workflowId);
+  check("a new workflow has room for each connection, and no card crowds another", fresh.problems.length === 0, fresh);
+  const yes = fresh.nodes.get(ids.tell ?? "");
+  const no = fresh.nodes.get(ids.quiet ?? "");
+  check(
+    "a condition's yes child is beside it and its no child is below the yes child",
+    yes !== undefined &&
+      no !== undefined &&
+      yes.at.y === fresh.nodes.get(ids.check ?? "")?.at.y &&
+      no.at.x === yes.at.x &&
+      no.at.y >= yes.at.y + yes.size.height + ROW_GAP,
+    { yes, no },
+  );
+
+  const edited = await call("edit", "edit_workflow", {
+    workflowId,
+    title: "Morning news digest",
+    ops: [
+      { op: "move", node: ids.label, at: { x: 0, y: -400 } },
+      { op: "update", node: ids.news, fields: { task: "Find three news items." } },
+      { op: "remove", node: ids.label },
+    ],
+  });
+  check("edit_workflow moves, changes and removes", edited.ok, edited.value);
+  const after = await call("read-layout", "read_workflow", { workflowId, layout: true });
+  const afterGraph = workflowRead.parse(after.value);
+  check(
+    "the rename, the new task and the removal are saved",
+    afterGraph.title === "Morning news digest" &&
+      afterGraph.nodes.length === 5 &&
+      afterGraph.nodes.some((node) => node.fields.task === "Find three news items."),
+    afterGraph,
+  );
+  check(
+    "a read with layout has positions",
+    afterGraph.nodes.every((node) => node.at !== undefined),
+    afterGraph,
+  );
+
+  const before = await runCauseEffect(workflows.get(workflowId));
+  const was = (id: string | undefined) => before.graph.nodes.find((node) => node.id === id)?.at;
+  const inserted = await call("insert", "edit_workflow", {
+    workflowId,
+    ops: [
+      { op: "disconnect", from: ids.news, to: ids.check },
+      { op: "add", ref: "gate", kind: "approval", from: ids.news, fields: { question: "Go on?" } },
+      { op: "connect", from: "gate", to: ids.check },
+    ],
+  });
+  check("edit_workflow puts a step between two nodes", inserted.ok, inserted.value);
+  const gateId = created.parse(inserted.value).ids.gate;
+  const moved = await runCauseEffect(workflows.get(workflowId));
+  const now = (id: string | undefined) => moved.graph.nodes.find((node) => node.id === id)?.at;
+  const layout = {
+    news: now(ids.news),
+    gate: now(gateId),
+    check: now(ids.check),
+    tell: now(ids.tell),
+    checkBefore: was(ids.check),
+    tellBefore: was(ids.tell),
+  };
+  check(
+    "the inserted step takes the old column, and the later steps move right by its column",
+    layout.news !== undefined &&
+      layout.gate?.x === layout.news.x + 350 + COLUMN_GAP &&
+      layout.gate.y === layout.news.y &&
+      layout.check?.x === (layout.checkBefore?.x ?? 0) + 300 + COLUMN_GAP &&
+      layout.tell?.x === (layout.tellBefore?.x ?? 0) + 300 + COLUMN_GAP,
+    layout,
+  );
+  const afterInsert = await layoutProblems("read-layout-insert", workflowId);
+  check(
+    "after the insert, each connection has room and no card crowds another",
+    afterInsert.problems.length === 0,
+    afterInsert,
+  );
+
+  const messy = await call("mess", "edit_workflow", {
+    workflowId,
+    ops: [
+      { op: "move", node: gateId, at: { x: 40, y: 30 } },
+      { op: "move", node: ids.tell, at: { x: -500, y: 600 } },
+    ],
+  });
+  check(
+    "move ops put cards on top of each other",
+    messy.ok && (await layoutProblems("read-layout-mess", workflowId)).problems.length > 0,
+    messy.value,
+  );
+  const tidied = await call("tidy", "edit_workflow", { workflowId, tidy: true });
+  const tidy = await layoutProblems("read-layout-tidy", workflowId);
+  check("tidy lays the graph out again with room for each connection", tidied.ok && tidy.problems.length === 0, tidy);
+
+  const refusedWith = (result: { ok: boolean; value: unknown }, text: string) =>
+    !result.ok && JSON.stringify(result.value).includes(text);
+  const badEdge = await call("failure-edge", "edit_workflow", {
+    workflowId,
+    ops: [{ op: "connect", from: ids.news, to: ids.tell, branch: "no" }],
+  });
+  check(
+    "a branch edge from an agent is refused with the reason",
+    refusedWith(badEdge, "only an edge from a condition"),
+    badEdge.value,
+  );
+  const conditionExit = (label: string, op: Partial<WorkflowOp>, more: WorkflowOp[] = []) =>
+    call(label, "edit_workflow", {
+      title: "Refused exit",
+      ops: [
+        { op: "add", ref: "ready", kind: "condition", fields: { rule: "Is it ready?" } },
+        { op: "add", ref: "work", kind: "agent", from: "ready", ...op },
+        ...more,
+      ],
+    });
+  const work = { agentId: "agent-research", task: "Do the work." };
+  const noBranch = await conditionExit("failure-no-branch", { fields: work });
+  check(
+    "a condition exit with no branch is refused with its operation and refs (#43596)",
+    refusedWith(noBranch, "Op 2: edge ready -> work: an edge from a condition needs branch yes or no."),
+    noBranch.value,
+  );
+  const secondEdge = await conditionExit("failure-second-edge", { branch: "yes", fields: work }, [
+    { op: "connect", from: "ready", to: "work" },
+  ]);
+  check(
+    "a second connect with no branch is refused as the wrong operation, not the add",
+    refusedWith(secondEdge, "Op 3: edge ready -> work: "),
+    secondEdge.value,
+  );
+  const branchField = await conditionExit("failure-branch-field", { fields: { ...work, branch: "yes" } });
+  check(
+    "branch inside fields is refused as a wrong field",
+    refusedWith(branchField, "Op 2: branch is not a field of agent steps."),
+    branchField.value,
+  );
+  const badAgent = await call("failure-agent", "edit_workflow", {
+    workflowId,
+    ops: [{ op: "update", node: ids.news, fields: { agentId: "agent-gone" } }],
+  });
+  check("an unknown agent is refused", refusedWith(badAgent, "agent-gone"), badAgent.value);
+  const badModel = await call("failure-model", "edit_workflow", {
+    workflowId,
+    ops: [{ op: "update", node: ids.news, fields: { provider: "grok", model: "grok-4.7" } }],
+  });
+  const newsAfterModel = (await runCauseEffect(workflows.get(workflowId))).graph.nodes.find(
+    (node) => node.id === ids.news,
+  );
+  const clearedModel = await call("clear-model", "edit_workflow", {
+    workflowId,
+    ops: [{ op: "update", node: ids.news, fields: { provider: null, model: "", effort: null } }],
+  });
+  check("an empty or null model on an agent step is accepted as a clear", clearedModel.ok, clearedModel.value);
+  check(
+    "a model on an agent step is refused, with the llm step as the way, and is not saved",
+    !badModel.ok &&
+      JSON.stringify(badModel.value).includes("llm step") &&
+      newsAfterModel !== undefined &&
+      newsAfterModel.fields.model !== "grok-4.7",
+    badModel.value,
+  );
+  const beforeWrongField = (await runCauseEffect(workflows.get(workflowId))).revision;
+  const wrongField = await call("failure-unknown-field", "edit_workflow", {
+    workflowId,
+    ops: [{ op: "add", ref: "wrong", kind: "agent", fields: { agentId: "agent-research", instructions: "Find news" } }],
+  });
+  check(
+    "a field name that a step does not have is refused with the valid names, and nothing is saved",
+    !wrongField.ok &&
+      JSON.stringify(wrongField.value).includes("instructions is not a field of agent steps") &&
+      JSON.stringify(wrongField.value).includes("Use: agentId, task, answer, runIn, stepName.") &&
+      (await runCauseEffect(workflows.get(workflowId))).revision === beforeWrongField,
+    wrongField.value,
+  );
+  const emailOutput = (requestId: string, fields: { action?: string; mode?: string; to?: string }) =>
+    call(requestId, "edit_workflow", {
+      title: "Answer email",
+      ops: [
+        { op: "add", ref: "mail", kind: "trigger", fields: { trigger: "email", connectionId: "acct-1" } },
+        { op: "add", ref: "reply", kind: "output", from: "mail", fields: { target: "email", ...fields } },
+      ],
+    });
+  const beforeNoMode = (await runCauseEffect(workflows.list())).length;
+  const noMode = await emailOutput("failure-email-mode", { action: "reply" });
+  check(
+    "an email output with no mode is refused, because it would send with no Send card (#35132)",
+    refusedWith(noMode, "Op 2: the email output has no mode") &&
+      (await runCauseEffect(workflows.list())).length === beforeNoMode,
+    noMode.value,
+  );
+  const draftOutput = await emailOutput("email-draft", { action: "reply", mode: "draft" });
+  check("an email output with mode draft is saved", draftOutput.ok, draftOutput.value);
+  const { workflowId: mailId, ids: mailIds } = created.parse(draftOutput.value);
+  const clearedMode = await call("failure-email-mode-clear", "edit_workflow", {
+    workflowId: mailId,
+    ops: [{ op: "update", node: mailIds.reply, fields: { mode: null } }],
+  });
+  check(
+    "an edit cannot remove the mode of an email output",
+    refusedWith(clearedMode, "has no mode"),
+    clearedMode.value,
+  );
+  const senderFilter = (requestId: string, from: string | null) =>
+    call(requestId, "edit_workflow", {
+      workflowId: mailId,
+      ops: [{ op: "update", node: mailIds.mail, fields: { from } }],
+    });
+  for (const from of ["acme.com", "Stripe"]) {
+    const noAddress = await senderFilter(`failure-email-from-${from}`, from);
+    check(
+      `an email trigger with from "${from}" is refused, because it would start for every sender`,
+      refusedWith(noAddress, "has no email address"),
+      noAddress.value,
+    );
+  }
+  for (const from of ["@acme.com", "Ann <ann@acme.test>, @acme.com", null]) {
+    const accepted = await senderFilter(`email-from-${from}`, from);
+    check(`an email trigger with from ${from} is saved`, accepted.ok, accepted.value);
+  }
+  const triggerFields = (requestId: string, fields: Record<"files" | "text", string | number | boolean>) =>
+    call(requestId, "edit_workflow", {
+      workflowId: mailId,
+      ops: [{ op: "update", node: mailIds.mail, fields }],
+    });
+  const filesTrue = await triggerFields("failure-email-files", { files: true, text: "Invoice" });
+  check(
+    "an email trigger with files true is refused, because it would start for every email",
+    refusedWith(filesTrue, "Set files to only"),
+    filesTrue.value,
+  );
+  const numberFilter = await triggerFields("failure-email-text", { files: "only", text: 2026 });
+  check("a number as an email filter is refused", refusedWith(numberFilter, "text must be text"), numberFilter.value);
+  const filesOnly = await triggerFields("email-files", { files: "only", text: "Invoice" });
+  check("an email trigger with files only is saved", filesOnly.ok, filesOnly.value);
+  const replyTo = await emailOutput("failure-email-to", { mode: "send", to: "boss@acme.test" });
+  check(
+    "a recipient with no action send is refused, because the email would go to the sender",
+    refusedWith(replyTo, "to works only with action send"),
+    replyTo.value,
+  );
+  let sendRefusal: string | null = "No send in this turn.";
+  const mailAccess: WorkflowEmailAccess = {
+    sendRefusal: () => sendRefusal,
+    mailboxes: () =>
+      Effect.succeed([
+        {
+          accountId: "acct-1",
+          address: "inbox@acme.test",
+          folders: ["INBOX", "Invoices"].map((path) => ({ path, name: path })),
+        },
+      ]),
+  };
+  const mailCall = (label: string, ops: readonly object[], workflowId?: string) =>
+    call(label, "edit_workflow", { ...(workflowId ? { workflowId } : { title: label }), ops }, undefined, mailAccess);
+  const mailOps = (mode: string, trigger: { from?: string; folder?: string; connectionId?: string } = {}) => [
+    { op: "add", ref: "mail", kind: "trigger", fields: { trigger: "email", connectionId: "acct-1", ...trigger } },
+    { op: "add", ref: "reply", kind: "output", from: "mail", fields: { target: "email", mode, action: "reply" } },
+  ];
+  const libraryBeforeSend = (await runCauseEffect(workflows.list())).length;
+  const refusedSend = await mailCall("failure-email-send", mailOps("send"));
+  check(
+    "an email output that sends is refused in a turn with no consent, and nothing is saved",
+    refusedWith(refusedSend, "No send in this turn.") &&
+      (await runCauseEffect(workflows.list())).length === libraryBeforeSend,
+    refusedSend.value,
+  );
+  const allowedDraft = await mailCall("email-draft-no-consent", mailOps("draft"));
+  check("an email output that saves drafts needs no consent", allowedDraft.ok, allowedDraft.value);
+  sendRefusal = null;
+  const allowedSend = await mailCall("email-send-consent", mailOps("send", { from: "@acme.com" }));
+  check("an email output that sends is saved with consent", allowedSend.ok, allowedSend.value);
+  const { workflowId: sendId, ids: sendIds } = created.parse(allowedSend.value);
+  sendRefusal = "No send in this turn.";
+  for (const [label, node, fields] of [
+    ["the recipient", sendIds.reply, { action: "send", to: "other@else.test", title: "Hi" }],
+    ["the sender filter", sendIds.mail, { from: null }],
+  ] as const) {
+    const change = await mailCall(`failure-send-${label}`, [{ op: "update", node, fields }], sendId);
+    check(
+      `a change of ${label} of a sending workflow needs consent`,
+      refusedWith(change, "No send in this"),
+      change.value,
+    );
+  }
+  sendRefusal = null;
+  const guarded = await mailCall("email-send-approval", [
+    { op: "add", ref: "mail", kind: "trigger", fields: { trigger: "email", connectionId: "acct-1" } },
+    { op: "add", ref: "ok", kind: "approval", from: "mail", fields: { question: "Send it?" } },
+    {
+      op: "add",
+      ref: "reply",
+      kind: "output",
+      from: "ok",
+      fields: { target: "email", mode: "send", action: "reply" },
+    },
+  ]);
+  check("a sending workflow with an approval is saved with consent", guarded.ok, guarded.value);
+  const { workflowId: guardedId, ids: guardedIds } = created.parse(guarded.value);
+  sendRefusal = "No send in this turn.";
+  for (const [label, ops] of [
+    [
+      "removes the approval",
+      [
+        { op: "remove", node: guardedIds.ok },
+        { op: "connect", from: guardedIds.mail, to: guardedIds.reply },
+      ],
+    ],
+    ["adds a way around the approval", [{ op: "connect", from: guardedIds.mail, to: guardedIds.reply }]],
+    ["changes a step before the send", [{ op: "update", node: guardedIds.ok, fields: { question: "Go?" } }]],
+  ] as const) {
+    const change = await mailCall(`failure-send-path-${label}`, ops, guardedId);
+    check(`an edit that ${label} needs consent`, refusedWith(change, "No send in this turn."), change.value);
+  }
+  const toDraft = await mailCall(
+    "send-to-draft",
+    [{ op: "update", node: guardedIds.reply, fields: { mode: "draft" } }],
+    guardedId,
+  );
+  check("a change from send to draft needs no consent", toDraft.ok, toDraft.value);
+  const otherStep = await mailCall("send-other-step", [{ op: "add", kind: "note", fields: { text: "Hi" } }], sendId);
+  check("another change of a sending workflow needs no consent", otherStep.ok, otherStep.value);
+  for (const [field, value, text] of [
+    ["folder", "Receipts", "never starts for the folder"],
+    ["connectionId", "inbox@acme.test", "acct-1 (inbox@acme.test)"],
+  ] as const) {
+    const neverStarts = await mailCall(`failure-email-${field}`, mailOps("draft", { [field]: value }));
+    check(`an email trigger with ${field} ${value} is refused`, refusedWith(neverStarts, text), neverStarts.value);
+  }
+  const ruleFolder = await mailCall("email-rule-folder", mailOps("draft", { folder: "Invoices" }));
+  check("an email trigger on the folder of a sorting rule is saved", ruleFolder.ok, ruleFolder.value);
+  const mailDetail = await runCauseEffect(workflows.get(mailId));
+  const canvasMail = await runCauseEffect(
+    workflows.saveGraph({
+      workflowId: mailId,
+      baseRevision: mailDetail.revision,
+      graph: {
+        ...mailDetail.graph,
+        nodes: mailDetail.graph.nodes.map((node) =>
+          node.id === mailIds.reply ? { ...node, fields: { target: "email", action: "reply" } } : node,
+        ),
+      },
+    }),
+  );
+  assert.ok(canvasMail.ok);
+  const savedOutput = await call("email-other-field", "edit_workflow", {
+    workflowId: mailId,
+    ops: [{ op: "update", node: mailIds.reply, fields: { message: "Thank you" } }],
+  });
+  check("an edit of another field of a saved email output still works", savedOutput.ok, savedOutput.value);
+  const lockedDetail = await runCauseEffect(workflows.get(workflowId));
+  const saved = await runCauseEffect(
+    workflows.saveGraph({
+      workflowId,
+      baseRevision: lockedDetail.revision,
+      graph: {
+        ...lockedDetail.graph,
+        nodes: lockedDetail.graph.nodes.map((node) => (node.id === ids.start ? { ...node, locked: true } : node)),
+      },
+    }),
+  );
+  assert.ok(saved.ok);
+  const locked = await call("failure-locked", "edit_workflow", {
+    workflowId,
+    title: "Renamed by mistake",
+    ops: [{ op: "move", node: ids.start, at: { x: 900, y: 900 } }],
+  });
+  check("a locked node does not move", refusedWith(locked, "locked"), locked.value);
+  const unchanged = await runCauseEffect(workflows.get(workflowId));
+  check(
+    "a refused edit saves nothing, also not its rename",
+    unchanged.revision === saved.revision && unchanged.summary.title === "Morning news digest",
+    unchanged.summary,
+  );
+  const libraryBefore = (await runCauseEffect(workflows.list())).length;
+  const badNew = await call("failure-new", "edit_workflow", {
+    title: "Broken",
+    ops: [
+      { op: "add", ref: "go", kind: "trigger" },
+      { op: "remove", node: "missing" },
+    ],
+  });
+  const libraryAfter = (await runCauseEffect(workflows.list())).length;
+  check("a refused new workflow is not made", !badNew.ok && libraryAfter === libraryBefore, {
+    result: badNew.value,
+    libraryBefore,
+    libraryAfter,
+  });
+
+  const notes = (count: number) => Array.from({ length: count }, () => ({ op: "add", kind: "note" }));
+  const board = await call("board", "edit_workflow", {
+    title: "Board",
+    ops: [...notes(INPUT_LIMITS.workflowNodes - 1), { op: "add", ref: "last", kind: "prompt" }],
+  });
+  check("a workflow with the most nodes is accepted", board.ok, board.value);
+  const { workflowId: boardId, ids: boardIds } = created.parse(board.value);
+  const boardBefore = await runCauseEffect(workflows.get(boardId));
+  const tooMany = await call("failure-nodes", "edit_workflow", { workflowId: boardId, ops: notes(6) });
+  check(
+    "an edit over the node limit is refused with the limit, the count and what counts",
+    refusedWith(tooMany, "at most 200 nodes, and this edit makes 206. Notes, texts and shapes count."),
+    tooMany.value,
+  );
+  const longText = await call("failure-text", "edit_workflow", {
+    workflowId: boardId,
+    ops: [{ op: "update", node: boardIds.last, fields: { text: "x".repeat(INPUT_LIMITS.workflowNodeText + 1) } }],
+  });
+  check(
+    "a text over the limit is refused with the node, the field, the limit and the count",
+    refusedWith(longText, `Node ${boardIds.last}: text holds at most 20000 characters, and this edit gives 20001.`),
+    longText.value,
+  );
+  const manyFields = await call("failure-fields", "edit_workflow", {
+    title: "Many fields",
+    ops: [
+      {
+        op: "add",
+        ref: "wide",
+        kind: "prompt",
+        fields: Object.fromEntries(
+          Array.from({ length: INPUT_LIMITS.workflowNodeFields + 1 }, (_, index) => [`field${index}`, "x"]),
+        ),
+      },
+    ],
+  });
+  check(
+    "a node with too many fields is refused with its ref, the limit and the count",
+    refusedWith(manyFields, "Node wide: a node holds at most 32 fields, and this edit makes 33."),
+    manyFields.value,
+  );
+  const badName = await call("failure-field-name", "edit_workflow", {
+    title: "Bad name",
+    ops: [{ op: "add", kind: "prompt", fields: { ["x".repeat(65)]: "x" } }],
+  });
+  check(
+    "an invalid field gives no limit as the cause",
+    refusedWith(badName, "The workflow has an invalid node or field."),
+    badName.value,
+  );
+  check(
+    "an edit over a limit saves nothing",
+    (await runCauseEffect(workflows.get(boardId))).revision === boardBefore.revision,
+  );
+  const swapped = await call("swap", "edit_workflow", {
+    workflowId: boardId,
+    ops: [...notes(1), { op: "remove", node: boardIds.last }],
+  });
+  check("one edit can replace a node of a full workflow", swapped.ok, swapped.value);
+  const sources = Array.from({ length: 21 }, (_, index) => ({ op: "add", ref: `from${index}`, kind: "prompt" }));
+  const targets = Array.from({ length: 21 }, (_, index) => ({ op: "add", ref: `to${index}`, kind: "llm" }));
+  const mesh = await call("mesh", "edit_workflow", { title: "Mesh", ops: [...sources, ...targets] });
+  const { workflowId: meshId, ids: meshIds } = created.parse(mesh.value);
+  const links = sources.flatMap((from) =>
+    targets.map((to) => ({ op: "connect", from: meshIds[from.ref], to: meshIds[to.ref] })),
+  );
+  const half = INPUT_LIMITS.workflowEdges / 2;
+  for (const start of [0, half]) {
+    const linked = await call(`mesh-${start}`, "edit_workflow", {
+      workflowId: meshId,
+      ops: links.slice(start, start + half),
+    });
+    check(`${start + half} edges are accepted`, linked.ok, linked.value);
+  }
+  const tooManyEdges = await call("failure-edges", "edit_workflow", {
+    workflowId: meshId,
+    ops: links.slice(INPUT_LIMITS.workflowEdges, INPUT_LIMITS.workflowEdges + 1),
+  });
+  check(
+    "an edit over the edge limit is refused with the limit and the count",
+    refusedWith(tooManyEdges, "at most 400 edges, and this edit makes 401."),
+    tooManyEdges.value,
+  );
+
+  const libraryBeforeEvents = (await runCauseEffect(workflows.list())).length;
+  const badEvent = await call("failure-event", "edit_workflow", {
+    title: "Pull request review",
+    ops: [{ op: "add", kind: "trigger", fields: { trigger: "github", event: "pull_request.opened" } }],
+  });
+  check(
+    "an unknown trigger event is refused with the events to use, and makes no workflow",
+    !badEvent.ok &&
+      JSON.stringify(badEvent.value).includes("pull_request.opened") &&
+      JSON.stringify(badEvent.value).includes("pr.opened") &&
+      (await runCauseEffect(workflows.list())).length === libraryBeforeEvents,
+    badEvent.value,
+  );
+  const noEvent = await call("failure-no-event", "edit_workflow", {
+    title: "Telegram mentions",
+    ops: [{ op: "add", kind: "trigger", fields: { trigger: "telegram" } }],
+  });
+  check(
+    "a messaging trigger without an event is refused, and makes no workflow",
+    !noEvent.ok &&
+      JSON.stringify(noEvent.value).includes("mention") &&
+      (await runCauseEffect(workflows.list())).length === libraryBeforeEvents,
+    noEvent.value,
+  );
+  const savedNotes = z.object({ workflowId: z.string(), notes: z.array(z.string()).default([]) });
+  const handle = workflows;
+  const available: WorkflowGitHubAccess = { connected: true, missing: [], eventsOff: [] };
+  const saveTrigger = async (answer: WorkflowGitHubAccess | null, repositories: string, workflowId?: string) => {
+    accessAnswer = answer;
+    const node = workflowId
+      ? (await runCauseEffect(handle.get(workflowId))).graph.nodes.find(({ kind }) => kind === "trigger")?.id
+      : undefined;
+    const saved = await call("github-access", "edit_workflow", {
+      ...(workflowId ? { workflowId } : { title: "GitHub access" }),
+      ops: node
+        ? [{ op: "update", node, fields: { repositories } }]
+        : [{ op: "add", kind: "trigger", fields: { trigger: "github", event: "issue.opened", repositories } }],
+    });
+    assert.ok(saved.ok, JSON.stringify(saved.value));
+    return savedNotes.parse(saved.value);
+  };
+  const offline = await saveTrigger({ connected: false, missing: [], eventsOff: [] }, "acme/one");
+  check(
+    "a GitHub trigger saves with a note when GitHub is not connected (#44343)",
+    offline.notes.length === 1 && offline.notes.join().includes("Connect GitHub"),
+    offline,
+  );
+  const hidden = await saveTrigger({ ...available, missing: ["acme/two", "acme/three"] }, "acme/two\nacme/three");
+  check(
+    "one note names each repository that OpenBot cannot see",
+    hidden.notes.length === 1 &&
+      hidden.notes.join().includes("acme/two, acme/three") &&
+      hidden.notes.join().includes("Choose repositories"),
+    hidden,
+  );
+  const silent = await saveTrigger({ ...available, eventsOff: ["acme/one"] }, "acme/one");
+  check(
+    "a note names a repository that sends no events, and both labels of the button on its trigger",
+    silent.notes.length === 1 && silent.notes.join().includes("Choose repositories or Open GitHub"),
+    silent,
+  );
+  const watched = await saveTrigger(available, "acme/one");
+  const unknown = await saveTrigger(null, "acme/one");
+  check(
+    "a GitHub trigger has no note when its repositories are available or GitHub gives no answer",
+    watched.notes.length === 0 && unknown.notes.length === 0,
+    { watched, unknown },
+  );
+  accessAsked.length = 0;
+  const more = await saveTrigger({ ...available, missing: ["acme/new"] }, "Acme/One\nacme/new", watched.workflowId);
+  check(
+    "an edit asks GitHub only about the repositories that it adds",
+    JSON.stringify(accessAsked) === '[["acme/new"]]' && more.notes.join().includes("acme/new"),
+    { accessAsked, more },
+  );
+  accessAsked.length = 0;
+  await saveTrigger(available, "acme/new", watched.workflowId);
+  const renamed = await call("github-access-other", "edit_workflow", {
+    workflowId: watched.workflowId,
+    title: "Renamed",
+    ops: [{ op: "add", kind: "output", fields: { target: "notify" } }],
+  });
+  check(
+    "an edit that adds no repository does not ask GitHub",
+    renamed.ok && accessAsked.length === 0 && savedNotes.parse(renamed.value).notes.length === 0,
+    { accessAsked, renamed },
+  );
+  const review = await call("event", "edit_workflow", {
+    title: "Pull request review",
+    ops: [
+      { op: "add", ref: "pr", kind: "trigger", fields: { trigger: "github", repositories: "acme/app" } },
+      { op: "update", node: "pr", fields: { event: "pr.opened" } },
+    ],
+  });
+  const reviewId = z.object({ workflowId: z.string() }).parse(review.value).workflowId;
+  const reviewDetail = await runCauseEffect(workflows.get(reviewId));
+  const prTrigger = reviewDetail.graph.nodes.find((node) => node.kind === "trigger");
+  check(
+    "a later op of the same call can give a new trigger its event",
+    review.ok && prTrigger?.fields.event === "pr.opened",
+    prTrigger,
+  );
+  assert.ok(prTrigger);
+  database.connection
+    .prepare("UPDATE workflow_nodes SET fields_json = ? WHERE workflow_id = ? AND node_id = ?")
+    .run(JSON.stringify({ ...prTrigger.fields, event: "pull_request.opened" }), reviewId, prTrigger.id);
+  const otherField = await call("event-kept", "edit_workflow", {
+    workflowId: reviewId,
+    ops: [{ op: "update", node: prTrigger.id, fields: { filters: "notBot" } }],
+  });
+  const keptTrigger = (await runCauseEffect(workflows.get(reviewId))).graph.nodes.find(
+    (node) => node.id === prTrigger.id,
+  );
+  check(
+    "an edit that does not change the event keeps a saved event as it is",
+    otherField.ok && keptTrigger?.fields.event === "pull_request.opened" && keptTrigger.fields.filters === "notBot",
+    { result: otherField.value, trigger: keptTrigger },
+  );
+
+  const caseInput = "Shipment 4417: review the packet from the supplier in Gdansk.";
+  const fromNode = await call("failure-run-from-node", "run_workflow", {
+    workflowId,
+    fromNodeId: ids.news,
+    input: caseInput,
+  });
+  check(
+    "run_workflow refuses input with the fromNodeId of a later node and starts no run",
+    !fromNode.ok &&
+      JSON.stringify(fromNode.value).includes("full run") &&
+      (await runCauseEffect(workflows.runs({ workflowId, limit: 1 }))).runs.length === 0,
+    fromNode.value,
+  );
+  const run = await call("run", "run_workflow", { workflowId, input: caseInput }, "run-call");
+  check("run_workflow starts a run", run.ok, run.value);
+  const { runId } = runStarted.parse(run.value);
+  const repeated = await call("run-repeated", "run_workflow", { workflowId, input: caseInput }, "run-call");
+  check(
+    "a repeated run_workflow call starts no second run",
+    repeated.ok && runStarted.parse(repeated.value).runId === runId,
+    repeated.value,
+  );
+  const deadline = Date.now() + WAIT_MS;
+  let runs = await call("runs", "read_workflow_runs", { workflowId, runId });
+  const agentRunning = () =>
+    runRead.parse(runs.value).steps.some((step) => step.nodeId === ids.news && step.status === "running");
+  while (!agentRunning()) {
+    if (Date.now() > deadline) throw new Error(`The agent step did not start: ${JSON.stringify(runs.value)}`);
+    await new Promise((done) => setImmediate(done));
+    runs = await call("runs", "read_workflow_runs", { workflowId, runId });
+  }
+  check("read_workflow_runs shows the agent step running", runs.ok, runs.value);
+  check(
+    "the trigger of a run gives the run input as its output",
+    runRead.parse(runs.value).steps.some((step) => step.nodeId === ids.start && step.output === caseInput),
+    runs.value,
+  );
+  check(
+    "the agent step after the trigger gets the run input",
+    handoffs.length === 1 && handoffs[0]?.includes(caseInput) === true,
+    handoffs,
+  );
+  check(
+    "each step of a run read gives its kind and label",
+    runRead
+      .parse(runs.value)
+      .steps.some((step) => step.nodeId === ids.news && step.kind === "agent" && step.label === "agent-research"),
+    runs.value,
+  );
+  check(
+    "a run read gives the step name as the label of a named step",
+    runRead
+      .parse(runs.value)
+      .steps.some((step) => step.nodeId === ids.start && step.kind === "trigger" && step.label === "Morning start"),
+    runs.value,
+  );
+  const triggerInput = "Shipment 4418: review the packet from the supplier in Poznan.";
+  const fromTrigger = await call(
+    "run-from-trigger",
+    "run_workflow",
+    { workflowId, fromNodeId: ids.start, input: triggerInput },
+    "run-from-trigger-call",
+  );
+  check("run_workflow takes input in a run from a trigger", fromTrigger.ok, fromTrigger.value);
+  const triggerRunId = runStarted.parse(fromTrigger.value).runId;
+  let triggerRun = await call("runs-from-trigger", "read_workflow_runs", { workflowId, runId: triggerRunId });
+  const triggerAnswered = () =>
+    runRead.parse(triggerRun.value).steps.some((step) => step.nodeId === ids.start && step.status === "done");
+  while (!triggerAnswered()) {
+    if (Date.now() > deadline) throw new Error(`The trigger did not answer: ${JSON.stringify(triggerRun.value)}`);
+    await new Promise((done) => setImmediate(done));
+    triggerRun = await call("runs-from-trigger", "read_workflow_runs", { workflowId, runId: triggerRunId });
+  }
+  const textLimit = await call("runs-limit-text", "read_workflow_runs", { workflowId, limit: "2" });
+  check(
+    "tool_call gives an integer sent as text its type",
+    runList.safeParse(textLimit.value).data?.runs.length === 2,
+    textLimit.value,
+  );
+  check(
+    "the trigger of a run from that trigger gives the run input as its output",
+    runRead.parse(triggerRun.value).steps.some((step) => step.nodeId === ids.start && step.output === triggerInput),
+    triggerRun.value,
+  );
+  const badMediaModel = await call("failure-media-model", "edit_workflow", {
+    workflowId,
+    ops: [{ op: "add", kind: "image", fields: { prompt: "A poster", model: "no-such-model" } }],
+  });
+  check(
+    "an image node with an unknown model is refused with the models to use",
+    refusedWith(badMediaModel, "gpt-image"),
+    badMediaModel.value,
+  );
+  const videoModel = await call("failure-media-kind", "edit_workflow", {
+    workflowId,
+    ops: [{ op: "add", kind: "image", fields: { prompt: "A clip", media: "video", model: "gpt-image" } }],
+  });
+  check(
+    "an image model that cannot make video is refused for a video node",
+    refusedWith(videoModel, "grok-imagine"),
+    videoModel.value,
+  );
+  const badMedia = await call("failure-media", "edit_workflow", {
+    workflowId,
+    ops: [{ op: "add", kind: "image", fields: { prompt: "A song", media: "audio" } }],
+  });
+  check("an unknown media kind is refused", refusedWith(badMedia, "video"), badMedia.value);
+  const badEffort = await call("failure-effort", "edit_workflow", {
+    workflowId,
+    ops: [{ op: "add", kind: "llm", fields: { prompt: "Say hi.", effort: "turbo" } }],
+  });
+  check(
+    "an unknown registry value is refused with the values to use",
+    !badEffort.ok &&
+      JSON.stringify(badEffort.value).includes("Set effort to one of: ") &&
+      JSON.stringify(badEffort.value).includes("high"),
+    badEffort.value,
+  );
+  const badAction = await call("failure-action", "edit_workflow", {
+    workflowId,
+    ops: [{ op: "add", kind: "output", fields: { target: "discord", action: "edit" } }],
+  });
+  check("an unknown output action is refused", refusedWith(badAction, "Set action to one of: "), badAction.value);
+  const media = await call("media", "edit_workflow", {
+    workflowId,
+    ops: [
+      { op: "add", ref: "idea", kind: "prompt", fields: { text: "A bicycle poster for a spring sale." } },
+      { op: "add", ref: "title", kind: "llm", from: "idea", fields: { prompt: "Write a title for this poster." } },
+      {
+        op: "add",
+        ref: "poster",
+        kind: "image",
+        from: "title",
+        fields: { prompt: "Draw the poster.", media: "image", model: "gpt-image", aspect: "16:9" },
+      },
+    ],
+  });
+  check("edit_workflow adds an image step after a model step", media.ok, media.value);
+  const mediaIds = z.object({ ids: created.shape.ids }).parse(media.value).ids;
+  const poster = (await runCauseEffect(workflows.get(workflowId))).graph.nodes.find(
+    (node) => node.id === mediaIds.poster,
+  );
+  check(
+    "the image step keeps its media, model and aspect",
+    poster?.kind === "image" && poster.fields.model === "gpt-image" && poster.fields.aspect === "16:9",
+    poster,
+  );
+  const missingStep = await call("failure-step-missing", "run_workflow", {
+    workflowId,
+    fromNodeId: "no-such-node",
+    only: true,
+  });
+  check("run_workflow only on a missing node is a tool failure", !missingStep.ok, missingStep.value);
+  const onlyNoNode = await call("failure-only-no-node", "run_workflow", { workflowId, only: true });
+  check("run_workflow only with no fromNodeId is a tool failure", !onlyNoNode.ok, onlyNoNode.value);
+  const onlyInput = await call("failure-only-input", "run_workflow", {
+    workflowId,
+    fromNodeId: mediaIds.title,
+    only: true,
+    input: "case",
+  });
+  check("run_workflow only with input is a tool failure", !onlyInput.ok, onlyInput.value);
+  const stepDeadline = Date.now() + WAIT_MS;
+  const soloSteps = async (label: string) =>
+    stepList.parse((await call(label, "read_workflow_runs", { workflowId })).value).steps ?? [];
+  const ideaRun = await call("run-step-idea", "run_workflow", { workflowId, fromNodeId: mediaIds.idea, only: true });
+  const ideaStepId = stepStarted.parse(ideaRun.value).stepId;
+  while ((await soloSteps("runs-steps")).find((step) => step.stepId === ideaStepId)?.status !== "done") {
+    if (Date.now() > stepDeadline) throw new Error("The prompt step did not end.");
+    await new Promise((done) => setImmediate(done));
+  }
+  const stepRun = await call(
+    "run-step",
+    "run_workflow",
+    { workflowId, fromNodeId: mediaIds.title, only: true },
+    "run-step-call",
+  );
+  check("run_workflow only starts one step", stepRun.ok, stepRun.value);
+  const { stepId } = stepStarted.parse(stepRun.value);
+  const stepAgain = await call(
+    "run-step-repeated",
+    "run_workflow",
+    { workflowId, fromNodeId: mediaIds.title, only: true },
+    "run-step-call",
+  );
+  check(
+    "a repeated run_workflow only call starts no second step",
+    stepAgain.ok && stepStarted.parse(stepAgain.value).stepId === stepId,
+    stepAgain.value,
+  );
+  let answered = (await soloSteps("runs-steps")).find((step) => step.stepId === stepId);
+  while (answered?.status !== "done") {
+    if (Date.now() > stepDeadline) throw new Error(`The single step did not end: ${JSON.stringify(answered)}`);
+    await new Promise((done) => setImmediate(done));
+    answered = (await soloSteps("runs-steps")).find((step) => step.stepId === stepId);
+  }
+  check("read_workflow_runs lists the single step with its output", answered.output === TITLE_ANSWER, answered);
+  check(
+    "the single step gives the settings that it used",
+    answered.settings?.prompt === "Write a title for this poster.",
+    answered,
+  );
+  check(
+    "the single step names the node and the step that gave its input",
+    answered.inputs?.some(
+      (source) => source.from === mediaIds.idea && source.type === "text" && source.stepId === ideaStepId,
+    ) === true,
+    answered,
+  );
+  const changedTitle = await call("media-update", "edit_workflow", {
+    workflowId,
+    ops: [{ op: "update", node: mediaIds.title, fields: { prompt: "Write a short title." } }],
+  });
+  check("edit_workflow changes the model step after its run", changedTitle.ok, changedTitle.value);
+  const keptStep = (await soloSteps("runs-steps-after-edit")).find((step) => step.stepId === stepId);
+  check(
+    "a step keeps the settings that it used after the node changes",
+    keptStep?.settings?.prompt === "Write a title for this poster.",
+    keptStep,
+  );
+
+  const list = await call("list", "list_workflows", {});
+  check(
+    "list_workflows shows the workflow with its last run",
+    list.ok &&
+      JSON.stringify(list.value).includes("Morning news digest") &&
+      JSON.stringify(list.value).includes("lastRun"),
+    list.value,
+  );
+
+  const scheduled = await call("schedule", "edit_workflow", {
+    workflowId,
+    ops: [{ op: "update", node: ids.start, schedule: { kind: "daily", time: "08:00" } }],
+  });
+  const scheduledDetail = await runCauseEffect(workflows.get(workflowId));
+  const trigger = scheduledDetail.graph.nodes.find((node) => node.id === ids.start);
+  check(
+    "a schedule on a manual trigger makes it a schedule trigger",
+    scheduled.ok && trigger?.fields.trigger === "schedule" && JSON.stringify(trigger.schedule).includes("08:00"),
+    trigger,
+  );
+  const nextDueAt = scheduledDetail.triggers.find((state) => state.nodeId === ids.start)?.nextDueAt;
+  const requesterClock =
+    nextDueAt &&
+    new Intl.DateTimeFormat("en-GB", {
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+      timeZone: REQUESTER_TIMEZONE,
+    }).format(new Date(nextDueAt));
+  check(
+    "a schedule that an agent sets runs at that time in the requester's time zone, not the host's",
+    trigger?.fields.timezone === REQUESTER_TIMEZONE && requesterClock === "08:00",
+    { timezone: trigger?.fields.timezone, nextDueAt },
+  );
+
+  const revisionOf = async () =>
+    z.object({ revision: z.number() }).parse((await call("read-near-revision", "read_workflow", { workflowId })).value)
+      .revision;
+  const beforeNear = await revisionOf();
+  const nearId = `${workflowId.slice(0, 20)}${workflowId[20] === "a" ? "b" : "a"}${workflowId.slice(21)}`;
+  const askedBeforeNear = deleteAsked.length;
+  for (const [name, args] of [
+    ["read_workflow", {}],
+    ["edit_workflow", { ops: [{ op: "add", kind: "note", fields: { text: "Wrong workflow." } }] }],
+    ["run_workflow", {}],
+    ["read_workflow_runs", {}],
+    ["delete_workflow", {}],
+  ] as const) {
+    const near = await call(`failure-near-${name}`, name, { workflowId: nearId, ...args });
+    check(
+      `${name} with one wrong character names the near workflow and its id`,
+      refusedWith(near, `No workflow has the id ${nearId}.`) && refusedWith(near, `has the id ${workflowId}, which`),
+      near.value,
+    );
+  }
+  check(
+    "a near id changes nothing and asks for no delete",
+    (await revisionOf()) === beforeNear && deleteAsked.length === askedBeforeNear,
+    { beforeNear, asked: deleteAsked.length },
+  );
+  const key = `ghp_${"a1B2".repeat(9)}`;
+  const keyed = await call("create-key-title", "edit_workflow", { title: `Deploy ${key}` });
+  const keyedId = z.object({ workflowId: z.string() }).parse(keyed.value).workflowId;
+  const nearKeyed = await call("failure-near-key-title", "read_workflow", { workflowId: keyedId.slice(0, -1) });
+  check(
+    "a near id masks a key in the title of the workflow",
+    refusedWith(nearKeyed, `has the id ${keyedId}, which`) && !refusedWith(nearKeyed, key),
+    nearKeyed.value,
+  );
+  await call("delete-key-title", "delete_workflow", { workflowId: keyedId });
+  deleteAsked.length = askedBeforeNear;
+  const unknownId = await call("failure-unknown-id", "edit_workflow", { workflowId: "Poster", title: "Renamed" });
+  check(
+    "an id that is not near a workflow points to list_workflows",
+    refusedWith(unknownId, "openbot.list_workflows"),
+    unknownId.value,
+  );
+
+  deleteAnswer = false;
+  const declined = await call("failure-delete-declined", "delete_workflow", { workflowId });
+  const kept = await call("read-after-decline", "read_workflow", { workflowId });
+  check(
+    "a declined delete_workflow is a tool failure and keeps the workflow",
+    refusedWith(declined, "declined") && kept.ok && deleteAsked.length === 1,
+    declined.value,
+  );
+  deleteAnswer = true;
+  const removed = await call("delete", "delete_workflow", { workflowId });
+  check("delete_workflow removes it after the approval", removed.ok && deleteAsked.length === 2, removed.value);
+  const gone = await call("failure-missing", "read_workflow", { workflowId });
+  check("a deleted workflow reads as a tool failure", !gone.ok, gone.value);
+
+  const untriggered = await call("create-no-trigger", "edit_workflow", {
+    title: "Poster title",
+    ops: [
+      { op: "add", ref: "idea", kind: "prompt", fields: { text: "A bicycle poster for a spring sale." } },
+      { op: "add", ref: "title", kind: "llm", from: "idea", fields: { prompt: "Write a title for this poster." } },
+    ],
+  });
+  check("edit_workflow makes a workflow with no trigger", untriggered.ok, untriggered.value);
+  const plain = created.parse(untriggered.value);
+  const plainRun = await call("run-no-trigger", "run_workflow", { workflowId: plain.workflowId });
+  check("run_workflow runs a workflow with no trigger", plainRun.ok, plainRun.value);
+  const plainRunId = runStarted.parse(plainRun.value).runId;
+  const plainDeadline = Date.now() + WAIT_MS;
+  const plainTitle = async () =>
+    runRead
+      .parse(
+        (await call("runs-no-trigger", "read_workflow_runs", { workflowId: plain.workflowId, runId: plainRunId }))
+          .value,
+      )
+      .steps.find((step) => step.nodeId === plain.ids.title);
+  let titled = await plainTitle();
+  while (titled?.status !== "done") {
+    if (Date.now() > plainDeadline) throw new Error(`The run with no trigger did not end: ${JSON.stringify(titled)}`);
+    await new Promise((done) => setImmediate(done));
+    titled = await plainTitle();
+  }
+  check("each step of a run with no trigger runs", titled.output === TITLE_ANSWER, titled);
+
+  const ranStep = z.object({
+    stepId: z.string(),
+    nodeId: z.string(),
+    status: z.string(),
+    label: z.string().optional(),
+    settings: z.record(z.string(), z.unknown()).optional(),
+  });
+  const readRun = async (workflow: string, node: string | undefined, runId?: string) => {
+    const read = await call("named-read", "read_workflow_runs", {
+      workflowId: workflow,
+      ...(runId ? { runId } : { limit: 1 }),
+    });
+    const value = runId ? read.value : z.object({ runs: z.array(z.unknown()) }).parse(read.value).runs[0];
+    return z
+      .object({ steps: z.array(ranStep) })
+      .parse(value)
+      .steps.filter((step) => step.nodeId === node);
+  };
+  const endedSteps = async (count: number, read: () => Promise<z.infer<typeof ranStep>[]>) => {
+    const deadline = Date.now() + WAIT_MS;
+    let steps = await read();
+    while (steps.length < count || steps.some((step) => step.status === "running")) {
+      if (Date.now() > deadline) throw new Error(`The named step did not end: ${JSON.stringify(steps)}`);
+      await new Promise((done) => setImmediate(done));
+      steps = await read();
+    }
+    return steps;
+  };
+  const shown = (steps: readonly z.infer<typeof ranStep>[]) =>
+    steps.map((step) => `${step.label}/${step.settings?.model}`).join(", ");
+  const editNode = async (
+    workflow: string,
+    node: string | undefined,
+    fields: { stepName: string; prompt?: string; model?: string; duration?: null },
+  ) => {
+    const edited = await call("named-edit", "edit_workflow", {
+      workflowId: workflow,
+      ops: [{ op: "update", node, fields }],
+    });
+    assert.ok(edited.ok, JSON.stringify(edited.value));
+  };
+  const newRun = async (workflow: string, fromNodeId?: string) =>
+    runStarted.parse(
+      (await call("named-run", "run_workflow", { workflowId: workflow, ...(fromNodeId ? { fromNodeId } : {}) })).value,
+    ).runId;
+
+  const draft = created.parse(
+    (
+      await call("named-create", "edit_workflow", {
+        title: "Slogan draft",
+        ops: [
+          {
+            op: "add",
+            ref: "draft",
+            kind: "llm",
+            fields: { stepName: "Draft A", provider: "codex", model: "model-a", prompt: "Draft a slogan." },
+          },
+        ],
+      })
+    ).value,
+  );
+  const draftNode = draft.ids.draft;
+  const draftRun = await newRun(draft.workflowId);
+  const readDraft = () => readRun(draft.workflowId, draftNode, draftRun);
+  const [failedDraft] = await endedSteps(1, readDraft);
+  assert.ok(failedDraft?.status === "failed");
+  await editNode(draft.workflowId, draftNode, { stepName: "Draft B", model: "model-b" });
+  const afterRename = [...(await readDraft()), ...(await readRun(draft.workflowId, draftNode))];
+  check(
+    "an earlier run keeps the step name that ran with its model, in one run and in the run list",
+    shown(afterRename) === "Draft A/model-a, Draft A/model-a",
+    afterRename,
+  );
+  const retryDraft = async (stepId: string, attempts: number) => {
+    assert.ok(workflows);
+    await runCauseEffect(workflows.retryStep({ stepId, requestId: `named-retry-${attempts}` }));
+    const last = (await endedSteps(attempts, readDraft)).at(-1);
+    assert.ok(last);
+    return last.stepId;
+  };
+  const secondId = await retryDraft(failedDraft.stepId, 2);
+  await editNode(draft.workflowId, draftNode, { stepName: "Draft C", model: NOT_OFFERED_MODEL });
+  const thirdId = await retryDraft(secondId, 3);
+  await editNode(draft.workflowId, draftNode, { stepName: "Draft D" });
+  await retryDraft(thirdId, 4);
+  await editNode(draft.workflowId, draftNode, { stepName: "Draft E", model: "model-e" });
+  const attempts = await readDraft();
+  check(
+    "each retry keeps its own name: after a new edit, with a model that is not offered, and after only a rename",
+    shown(attempts) === `Draft A/model-a, Draft B/model-b, Draft C/${DEFAULT_MODEL}, Draft D/${DEFAULT_MODEL}`,
+    attempts,
+  );
+  const contractSettings = await runCauseEffect(workflows.stepSettings(secondId));
+  check(
+    "the step settings that clients read do not have the saved name",
+    contractSettings.settings !== null && !("stepName" in contractSettings.settings),
+    contractSettings,
+  );
+
+  await editNode(draft.workflowId, draftNode, { stepName: "", prompt: "Draft a motto." });
+  const unnamedRun = await newRun(draft.workflowId);
+  const readUnnamed = () => readRun(draft.workflowId, draftNode, unnamedRun);
+  await endedSteps(1, readUnnamed);
+  await editNode(draft.workflowId, draftNode, { stepName: "Motto", prompt: "Draft a rhyme." });
+  const unnamed = await readUnnamed();
+  check(
+    "a step with no name keeps the prompt that it ran with as its label",
+    unnamed[0]?.label === "Draft a motto.",
+    unnamed,
+  );
+
+  database.connection
+    .prepare("UPDATE workflow_steps SET settings_json = json_remove(settings_json, '$.stepName') WHERE run_id = ?")
+    .run(draftRun);
+  const older = await readDraft();
+  check(
+    "a run saved by an earlier version names a first attempt from its own graph, and a retry from the workflow",
+    shown(older) === `Draft A/model-a, Motto/model-b, Motto/${DEFAULT_MODEL}, Motto/${DEFAULT_MODEL}`,
+    older,
+  );
+
+  const chain = created.parse(
+    (
+      await call("named-chain", "edit_workflow", {
+        title: "Title chain",
+        ops: [
+          { op: "add", ref: "topic", kind: "prompt", fields: { text: "A bicycle." } },
+          {
+            op: "add",
+            ref: "title",
+            kind: "llm",
+            from: "topic",
+            fields: { stepName: "Title A", provider: "codex", model: "model-a", prompt: "Write a title for it." },
+          },
+          { op: "add", ref: "again", kind: "condition", from: "title", fields: { rule: LOOP_RULE } },
+          { op: "connect", from: "again", to: "title", branch: "yes" },
+        ],
+      })
+    ).value,
+  );
+  const titleNode = chain.ids.title;
+  const loopRun = await newRun(chain.workflowId);
+  const readLoop = () => readRun(chain.workflowId, titleNode, loopRun);
+  await endedSteps(2, readLoop);
+  await editNode(chain.workflowId, titleNode, { stepName: "Title B", model: "model-b" });
+  const passes = await readLoop();
+  check("each pass of a loop keeps its name", shown(passes) === "Title A/model-a, Title A/model-a", passes);
+
+  const only = (node: string | undefined) =>
+    call("named-only", "run_workflow", { workflowId: chain.workflowId, fromNodeId: node, only: true });
+  const readAlone = async () =>
+    z
+      .object({ steps: z.array(ranStep).default([]) })
+      .parse((await call("named-alone", "read_workflow_runs", { workflowId: chain.workflowId, limit: 5 })).value)
+      .steps.filter((step) => step.nodeId === titleNode);
+  const alone = await only(titleNode);
+  assert.ok(alone.ok, JSON.stringify(alone.value));
+  await endedSteps(1, readAlone);
+  await editNode(chain.workflowId, titleNode, { stepName: "Title C", model: "model-c" });
+  const aloneSteps = await readAlone();
+  check("a step that ran alone keeps its name after a rename", shown(aloneSteps) === "Title B/model-b", aloneSteps);
+  const reusedRun = await newRun(chain.workflowId, chain.ids.again);
+  const reused = await endedSteps(1, () => readRun(chain.workflowId, titleNode, reusedRun));
+  check("a step whose answer a new run uses again keeps its name", shown(reused) === "Title B/model-b", reused);
+
+  const clip = created.parse(
+    (
+      await call("named-clip", "edit_workflow", {
+        title: "Clip",
+        ops: [
+          {
+            op: "add",
+            ref: "clip",
+            kind: "image",
+            fields: { stepName: "Clip A", media: "video", model: "grok-imagine", prompt: "A bicycle.", duration: 10 },
+          },
+        ],
+      })
+    ).value,
+  );
+  const clipRun = await newRun(clip.workflowId);
+  const readClip = () => readRun(clip.workflowId, clip.ids.clip, clipRun);
+  const [failedClip] = await endedSteps(1, readClip);
+  assert.ok(failedClip);
+  await editNode(clip.workflowId, clip.ids.clip, { stepName: "Clip B", duration: null });
+  await runCauseEffect(workflows.retryStep({ stepId: failedClip.stepId, requestId: "named-clip-retry" }));
+  const clips = await endedSteps(2, readClip);
+  check(
+    "a retried video step keeps its name when the run writes the duration that it used",
+    clips.map((step) => `${step.label}/${step.settings?.duration}`).join(", ") === "Clip A/10, Clip B/6",
+    clips,
+  );
+
+  report.passed = true;
+} catch (error) {
+  report.failure = error instanceof Error ? (error.stack ?? error.message) : String(error);
+} finally {
+  if (workflows) await Effect.runPromise(workflows.close()).catch(() => {});
+  database.close();
+  await rm(directory, { recursive: true, force: true });
+  mkdirSync(OUT, { recursive: true });
+  writeFileSync(join(OUT, "report.json"), `${JSON.stringify(report, null, 2)}\n`);
+  process.stdout.write(`${report.passed ? "passed" : "FAILED"}: ${report.checks.length} checks; ${OUT}/report.json\n`);
+  if (report.failure) process.stderr.write(`${report.failure}\n`);
+  process.exitCode = report.passed ? 0 : 1;
+}

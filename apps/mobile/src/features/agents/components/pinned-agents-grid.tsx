@@ -1,0 +1,249 @@
+import { Link } from "expo-router";
+import { Typography } from "heroui-native";
+import { useThemeColor } from "heroui-native/hooks";
+import { createContext, memo, type PropsWithChildren, useCallback, useContext, useMemo, useState } from "react";
+import { View } from "react-native";
+import Animated, { FadeIn, FadeOut, LinearTransition, ReduceMotion } from "react-native-reanimated";
+import { useAgentChatPreview } from "@/features/agents/components/agent-chat-preview";
+import { AgentAndroidMenu, AgentContextMenuLink } from "@/features/agents/components/agent-context-menu";
+import { type AgentListRevealState, AgentListRowReveal } from "@/features/agents/components/agent-list-reveal";
+import { pinnedTileEntering, pinnedTileExiting, usePinMotion } from "@/features/agents/components/agent-pin-motion";
+import { AgentUnreadBadge } from "@/features/agents/components/agent-unread-badge";
+import { AgentWaitBadge, agentListStateLabel } from "@/features/agents/components/agent-wait-badge";
+import { AgentWorkingBadge } from "@/features/agents/components/agent-working-badge";
+import { AvatarCutout } from "@/features/agents/components/avatar-cutout";
+import { BloubAvatar } from "@/features/agents/components/bloub-avatar";
+import {
+  AgentDragPreview,
+  ChatDragArea,
+  PIN_AREA_KEY,
+  useChatDrag,
+  useChatDropTarget,
+  useHoldMenu,
+} from "@/features/agents/components/chat-drag";
+import { ChatLinkPressable } from "@/features/agents/components/chat-link-pressable";
+import { PINNED_AVATAR_SIZE, PrimaryAgentMark } from "@/features/agents/components/chat-row";
+import { useChatRowsAsleep } from "@/features/agents/components/chat-row-activation";
+import { useAgentChatPrefetch } from "@/features/agents/components/use-agent-chat-prefetch";
+import { useAgentRowState } from "@/features/agents/components/use-agent-row-state";
+import { agentOpenHref } from "@/features/agents/components/use-waiting-thread";
+import { usePrimaryAgentId } from "@/features/servers/model/use-primary-agent";
+import { useAgentRecord } from "@/features/workspace/components/use-agent-record";
+import type { MobileAgent } from "@/features/workspace/context/mobile-workspace-context";
+import { useReducedMotion } from "@/shared/lib/motion";
+import { EASE_OUT } from "@/shared/lib/motion-values";
+import { isAndroid, longPressDelay } from "@/shared/lib/platform";
+import { fitTallScript } from "@/shared/lib/tall-script";
+import { useText } from "@/shared/lib/text";
+import { typeScale } from "@/shared/lib/type-scale";
+
+const PINNED_LAYOUT = LinearTransition.duration(240).easing(EASE_OUT).reduceMotion(ReduceMotion.System);
+const PINNED_ENTER = FadeIn.duration(180).easing(EASE_OUT).reduceMotion(ReduceMotion.System);
+const PINNED_EXIT = FadeOut.duration(140).easing(EASE_OUT).reduceMotion(ReduceMotion.System);
+const PINNED_COLUMNS = 4;
+const PINNED_PADDING_X = 12;
+const TILE_REVEAL_STYLE = { width: "100%", alignItems: "center" } as const;
+
+const PinnedRevealContext = createContext<AgentListRevealState | null>(null);
+
+export function PinnedAgentsGrid({
+  agents,
+  animateLayout,
+  dropZone,
+  reveal,
+  children,
+}: PropsWithChildren<{
+  agents: MobileAgent[];
+  animateLayout: boolean;
+  dropZone: boolean;
+  reveal: AgentListRevealState;
+}>) {
+  const dropTarget = useChatDropTarget(PIN_AREA_KEY);
+  return (
+    <Animated.View layout={animateLayout ? PINNED_LAYOUT : undefined}>
+      {agents.length > 0 || children ? (
+        <Animated.View exiting={PINNED_EXIT} style={{ width: "100%" }}>
+          <View
+            ref={dropTarget}
+            collapsable={false}
+            style={{
+              flexDirection: "row",
+              flexWrap: "wrap",
+              rowGap: 18,
+              paddingHorizontal: PINNED_PADDING_X,
+              paddingTop: 14,
+              paddingBottom: 18,
+            }}
+          >
+            <PinnedRevealContext.Provider value={reveal}>
+              {agents.map((agent) => (
+                <PinnedAgentItem key={agent.id} agent={agent} />
+              ))}
+              {children}
+            </PinnedRevealContext.Provider>
+          </View>
+        </Animated.View>
+      ) : dropZone ? (
+        <PinDropZone dropTarget={dropTarget} />
+      ) : null}
+    </Animated.View>
+  );
+}
+
+function PinDropZone({ dropTarget }: { dropTarget: ReturnType<typeof useChatDropTarget> }) {
+  const { t } = useText();
+  const [border] = useThemeColor(["border"]);
+  const reducedMotion = useReducedMotion();
+  return (
+    <Animated.View
+      entering={reducedMotion ? undefined : PINNED_ENTER}
+      exiting={PINNED_EXIT}
+      style={{ paddingHorizontal: 16, paddingVertical: 12 }}
+    >
+      <View
+        ref={dropTarget}
+        collapsable={false}
+        className="h-24 items-center justify-center rounded-3xl border-2"
+        style={{ borderColor: border, borderStyle: "dashed" }}
+      >
+        <Typography.Paragraph className="text-muted" style={typeScale.caption}>
+          {t("mobile.agent.drag.pinHere")}
+        </Typography.Paragraph>
+      </View>
+    </Animated.View>
+  );
+}
+
+const PinnedAgentItem = memo(function PinnedAgentItem({ agent: listed }: { agent: MobileAgent }) {
+  const agent = useAgentRecord(listed);
+  const { t } = useText();
+  const primary = usePrimaryAgentId(agent.serverId) === agent.id;
+  const agentChatPreview = useAgentChatPreview(agent);
+  const [menuKey, setMenuKey] = useState(0);
+  const drag = useChatDrag("pin", () => ({
+    chat: { kind: "agent", id: agent.id },
+    pinned: true,
+    name: agent.name,
+    preview: <AgentDragPreview agent={agent} />,
+  }));
+  const holdMenu = useHoldMenu(drag, () => setMenuKey((key) => key + 1));
+  const { waitReason, mood, unreadTotal, openThreadTaskId, unreadInThreads } = useAgentRowState(agent);
+  const asleep = useChatRowsAsleep();
+  const openHref = agentOpenHref(agent, openThreadTaskId);
+  const prefetchChat = useAgentChatPrefetch(agent.id, agent.serverId, !openThreadTaskId);
+
+  const handleOpen = useCallback(() => {
+    agentChatPreview.onPress?.();
+    prefetchChat();
+  }, [agentChatPreview.onPress, prefetchChat]);
+  const handlePressOut = useCallback(() => {
+    agentChatPreview.onPressOut?.();
+    holdMenu.onPressOut();
+  }, [agentChatPreview.onPressOut, holdMenu.onPressOut]);
+
+  const openLabel = agent.title.trim()
+    ? t("mobile.agent.list.openPinnedWithTitle", { name: agent.name, title: agent.title.trim() })
+    : t("mobile.agent.list.openPinned", { name: agent.name });
+  const stateLabel = agentListStateLabel(t, openLabel, waitReason, unreadTotal, unreadInThreads);
+  const trigger = (
+    <ChatLinkPressable
+      chatId={openThreadTaskId ?? agent.id}
+      accessibilityLabel={primary ? `${stateLabel}, ${t("followUps.primary")}` : stateLabel}
+      accessibilityRole="button"
+      className="w-full items-center gap-2 px-1"
+      onPressIn={openThreadTaskId ? undefined : agentChatPreview.onPressIn}
+      onOpen={handleOpen}
+      delayLongPress={longPressDelay}
+      onLongPress={holdMenu.onLongPress}
+      onPressOut={handlePressOut}
+      style={({ pressed }) => ({ opacity: pressed ? 0.58 : 1 })}
+    >
+      <View style={{ width: PINNED_AVATAR_SIZE, height: PINNED_AVATAR_SIZE }}>
+        <AvatarCutout
+          size={PINNED_AVATAR_SIZE}
+          badge={
+            waitReason ? (
+              <AgentWaitBadge reason={waitReason} size={22} />
+            ) : mood === "working" ? (
+              <AgentWorkingBadge avatarSize={PINNED_AVATAR_SIZE} still={asleep} />
+            ) : unreadTotal > 0 ? (
+              <AgentUnreadBadge count={unreadTotal} avatarSize={PINNED_AVATAR_SIZE} />
+            ) : null
+          }
+        >
+          <BloubAvatar
+            agentId={agent.id}
+            serverId={agent.serverId}
+            hue={agent.avatarHue}
+            color={agent.avatarColor}
+            seed={agent.avatarSeed}
+            avatarUrl={agent.avatarUrl}
+            size={PINNED_AVATAR_SIZE}
+            animateIdle={false}
+            thinkingDots={false}
+            paused={asleep}
+            activityMood={mood}
+          />
+        </AvatarCutout>
+      </View>
+      <View className="w-full flex-row items-center justify-center gap-1">
+        {primary ? <PrimaryAgentMark /> : null}
+        <Typography.Paragraph
+          align="center"
+          className="shrink text-text-secondary"
+          numberOfLines={1}
+          style={fitTallScript(typeScale.pinnedName, agent.name)}
+        >
+          {agent.name}
+        </Typography.Paragraph>
+      </View>
+      {agentChatPreview.measurer}
+    </ChatLinkPressable>
+  );
+  return (
+    <PinnedChatItem chatId={agent.id}>
+      <ChatDragArea drag={drag} fill>
+        {isAndroid ? (
+          <View className="w-full">
+            <Link href={openHref} asChild>
+              <Link.Trigger>{trigger}</Link.Trigger>
+            </Link>
+            {menuKey > 0 ? <AgentAndroidMenu key={menuKey} agent={agent} onClose={() => setMenuKey(0)} /> : null}
+          </View>
+        ) : (
+          <AgentContextMenuLink
+            agent={agent}
+            href={openHref}
+            preview={openThreadTaskId ? null : agentChatPreview.preview}
+            dormant={asleep}
+          >
+            {trigger}
+          </AgentContextMenuLink>
+        )}
+      </ChatDragArea>
+    </PinnedChatItem>
+  );
+});
+
+export function PinnedChatItem({ chatId, children }: PropsWithChildren<{ chatId: string }>) {
+  const reveal = useContext(PinnedRevealContext);
+  const motion = usePinMotion(chatId);
+  const reducedMotion = useReducedMotion();
+  const exiting = useMemo(() => pinnedTileExiting(chatId), [chatId]);
+  return (
+    <Animated.View
+      entering={motion === "pin" && !reducedMotion ? pinnedTileEntering : undefined}
+      exiting={exiting}
+      layout={PINNED_LAYOUT}
+      style={{ width: `${100 / PINNED_COLUMNS}%`, alignItems: "center" }}
+    >
+      {reveal ? (
+        <AgentListRowReveal reveal={reveal} style={TILE_REVEAL_STYLE}>
+          {children}
+        </AgentListRowReveal>
+      ) : (
+        children
+      )}
+    </Animated.View>
+  );
+}

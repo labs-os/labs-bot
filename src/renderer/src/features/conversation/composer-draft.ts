@@ -1,0 +1,205 @@
+import { attachmentReferenceIds } from "@openbot/contracts/attachment-references";
+import { serializeChatTagReference } from "@openbot/contracts/chat-tag-references";
+import { INPUT_LIMITS } from "@openbot/contracts/input-limits";
+import {
+  type DraftAttachment,
+  isAttachmentSummary,
+  type MarketplaceSkillDetail,
+  SKILL_CREATION_REQUEST,
+} from "@openbot/contracts/ipc";
+import { isDynamicRecord, isString } from "@openbot/contracts/runtime-values";
+import { decodeQueueEditRequest, type QueueEditRequest } from "@openbot/contracts/team-protocol/queue-edit-v1";
+import { skillExamplePrompt } from "@openbot/ui/components/skill-preview-text";
+import { saveLocalStorageToDisk } from "../../local-storage-save";
+import {
+  clearStoredQueueEdit,
+  clearStoredThreadQueueEdit,
+  EMPTY_DRAFT,
+  QUEUE_EDIT_STORAGE_KEY,
+  THREAD_QUEUE_EDIT_STORAGE_KEY,
+} from "./composer-draft-storage";
+import type { ComposerDraft } from "./conversation-types";
+
+export { clearStoredQueueEdit, clearStoredThreadQueueEdit, EMPTY_DRAFT, QUEUE_EDIT_STORAGE_KEY };
+
+export function copyComposerDraft(draft: ComposerDraft): ComposerDraft {
+  return {
+    text: draft.text,
+    attachments: [...draft.attachments],
+    replyToMessageId: draft.replyToMessageId,
+  };
+}
+
+export function appendSkillExample(
+  draft: ComposerDraft,
+  skill: Pick<MarketplaceSkillDetail, "id" | "name" | "examplePrompt">,
+): ComposerDraft {
+  return appendDraftLine(
+    draft,
+    `${serializeChatTagReference("skill", skill.name, skill.id)} ${skillExamplePrompt(skill)}`,
+  );
+}
+
+export function appendSkillCreationRequest(draft: ComposerDraft): ComposerDraft {
+  return appendDraftLine(draft, SKILL_CREATION_REQUEST);
+}
+
+export function appendDraftText(draft: ComposerDraft, text: string): ComposerDraft {
+  const trimmed = text.trim();
+  return trimmed ? appendDraftLine(draft, trimmed) : draft;
+}
+
+export function appendRestoredDraft(draft: ComposerDraft, restored: ComposerDraft): ComposerDraft {
+  const kept = new Set(draft.attachments.map((attachment) => attachment.id));
+  return {
+    text: draft.text.trim() ? appendDraftText(draft, restored.text).text : restored.text,
+    attachments: [...draft.attachments, ...restored.attachments.filter((attachment) => !kept.has(attachment.id))],
+    replyToMessageId: draft.replyToMessageId ?? restored.replyToMessageId,
+  };
+}
+
+function appendDraftLine(draft: ComposerDraft, line: string): ComposerDraft {
+  return { ...draft, text: draft.text ? `${draft.text}\n${line}` : line };
+}
+
+type StoredQueueSave = Extract<QueueEditRequest, { action: "save" }>;
+export interface QueueEditBackup extends ComposerDraft {
+  spokenWords?: string;
+}
+export interface StoredQueueEdit {
+  agentId: string;
+  serverId: string;
+  deliveryId: string;
+  editId: string;
+  originalAttachmentIds: string[];
+  originalText?: string | undefined;
+  draft: ComposerDraft;
+  backup: QueueEditBackup;
+  pendingSave?: StoredQueueSave;
+}
+function isComposerDraft(value: unknown): value is ComposerDraft {
+  return (
+    isDynamicRecord(value) &&
+    isString(value.text) &&
+    Array.isArray(value.attachments) &&
+    value.attachments.every(isAttachmentSummary) &&
+    (value.replyToMessageId === null || isString(value.replyToMessageId))
+  );
+}
+function isQueueEditBackup(value: unknown): value is QueueEditBackup {
+  return (
+    isComposerDraft(value) &&
+    (!("spokenWords" in value) || value.spokenWords === undefined || isString(value.spokenWords))
+  );
+}
+export function readStoredQueueEdit(): StoredQueueEdit | null {
+  try {
+    return decodeStoredQueueEdit(JSON.parse(window.localStorage.getItem(QUEUE_EDIT_STORAGE_KEY) ?? "null"));
+  } catch {
+    return null;
+  }
+}
+
+function decodeStoredQueueEdit(value: unknown): StoredQueueEdit | null {
+  if (
+    !isDynamicRecord(value) ||
+    !isString(value.agentId) ||
+    !isString(value.serverId) ||
+    !isString(value.deliveryId) ||
+    !isString(value.editId) ||
+    !Array.isArray(value.originalAttachmentIds) ||
+    !value.originalAttachmentIds.every(isString) ||
+    (value.originalText !== undefined && !isString(value.originalText)) ||
+    !isComposerDraft(value.draft) ||
+    !isQueueEditBackup(value.backup)
+  )
+    return null;
+  let pendingSave: StoredQueueSave | undefined;
+  if (value.pendingSave !== undefined) {
+    try {
+      const decoded = decodeQueueEditRequest(value.pendingSave);
+      if (decoded.action !== "save" || decoded.editId !== value.editId || decoded.deliveryId !== value.deliveryId)
+        return null;
+      pendingSave = decoded;
+    } catch {
+      return null;
+    }
+  }
+  return {
+    agentId: value.agentId,
+    serverId: value.serverId,
+    deliveryId: value.deliveryId,
+    editId: value.editId,
+    originalAttachmentIds: value.originalAttachmentIds,
+    ...(isString(value.originalText) ? { originalText: value.originalText } : {}),
+    draft: value.draft,
+    backup: value.backup,
+    ...(pendingSave ? { pendingSave } : {}),
+  };
+}
+
+export function draftAfterEndedEdit(
+  draft: ComposerDraft,
+  backup: ComposerDraft,
+  originalAttachmentIds: readonly string[],
+  changed: boolean,
+): { next: ComposerDraft; dropped: DraftAttachment[] } {
+  const original = new Set(originalAttachmentIds);
+  const added = draft.attachments.filter((attachment) => !original.has(attachment.id));
+  if (!changed) return { next: copyComposerDraft(backup), dropped: added };
+  const attachments = [...backup.attachments, ...added];
+  const before = backup.text.trim();
+  return {
+    next: {
+      text: before ? `${backup.text}\n\n${draft.text}` : draft.text,
+      attachments: attachments.slice(0, INPUT_LIMITS.messageAttachments),
+      replyToMessageId: before ? backup.replyToMessageId : draft.replyToMessageId,
+    },
+    dropped: attachments.slice(INPUT_LIMITS.messageAttachments),
+  };
+}
+
+export function queueEditChanged(
+  draft: ComposerDraft,
+  originalText: string | undefined,
+  originalAttachmentIds: readonly string[],
+): boolean {
+  const original = new Set(originalAttachmentIds);
+  return (
+    originalText === undefined ||
+    draft.text !== originalText ||
+    draft.attachments.length !== originalAttachmentIds.length ||
+    draft.attachments.some((attachment) => !original.has(attachment.id))
+  );
+}
+
+export interface StoredThreadQueueEdit extends StoredQueueEdit {
+  taskId: string;
+  draftKey: string;
+}
+
+export function readStoredThreadQueueEdit(): StoredThreadQueueEdit | null {
+  try {
+    return decodeStoredThreadQueueEdit(
+      JSON.parse(window.localStorage.getItem(THREAD_QUEUE_EDIT_STORAGE_KEY) ?? "null"),
+    );
+  } catch {
+    return null;
+  }
+}
+
+function decodeStoredThreadQueueEdit(value: unknown): StoredThreadQueueEdit | null {
+  const edit = decodeStoredQueueEdit(value);
+  if (!edit || !isDynamicRecord(value) || !isString(value.taskId) || !isString(value.draftKey)) return null;
+  return { ...edit, taskId: value.taskId, draftKey: value.draftKey };
+}
+
+export function storeThreadQueueEdit(edit: StoredThreadQueueEdit): void {
+  window.localStorage.setItem(THREAD_QUEUE_EDIT_STORAGE_KEY, JSON.stringify(edit));
+  saveLocalStorageToDisk();
+}
+
+export function rowAttachments(text: string, attachments: readonly DraftAttachment[]): DraftAttachment[] {
+  const referencedIds = attachmentReferenceIds(text);
+  return attachments.filter((attachment) => attachment.kind === "image" || !referencedIds.has(attachment.id));
+}

@@ -1,0 +1,65 @@
+@import "../../styles/shell.css";
+
+.web-app {
+  min-width: 0;
+  height: 100dvh;
+  color: var(--openbot-text-primary);
+  background: var(--openbot-bg-canvas);
+}
+
+:root[data-openbot-window-glass] .web-app {
+  background: transparent;
+}
+
+.web-slow-load-notice {
+  position: fixed;
+  z-index: var(--openbot-layer-toast);
+  bottom: var(--openbot-space-6);
+  left: 50%;
+  width: min(356px, calc(100vw - 2 * var(--openbot-space-4)));
+  translate: -50% 0;
+}
+
+.web-phone-app-stores {
+  width: 100%;
+  display: grid;
+  gap: var(--openbot-space-3);
+  margin-top: 30px;
+}
+
+.web-phone-app-store {
+  width: 100%;
+  height: 44px;
+}
+
+.web-phone-app-store-logo {
+  width: 18px;
+  height: 18px;
+  flex: none;
+}
+
+.web-phone-app-continue {
+  margin-top: var(--openbot-space-4);
+  color: var(--openbot-text-muted);
+}
+
+.web-consent-row.first-run-choice-improve {
+  align-items: flex-start;
+  border-top: 0;
+  padding: var(--openbot-space-1) 0 0;
+}
+
+.web-consent-row .ui-checkbox {
+  margin-top: 1px;
+}
+
+.sign-in-footer .first-run-consent-notice {
+  width: auto;
+  margin: 0;
+  text-align: inherit;
+}
+
+.web-consent-row .first-run-choice-improve-pop {
+  top: 0;
+  inset-inline-end: 0;
+}

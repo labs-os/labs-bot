@@ -1,0 +1,134 @@
+import { useThemeColor } from "heroui-native/hooks";
+import { type PropsWithChildren, useEffect, useState } from "react";
+import { View } from "react-native";
+import Animated, {
+  type CSSTransitionProperties,
+  Easing,
+  useAnimatedProps,
+  useAnimatedStyle,
+  useSharedValue,
+  withTiming,
+} from "react-native-reanimated";
+import Svg, { Circle } from "react-native-svg";
+import { useReducedMotion } from "@/shared/lib/motion";
+import { EASE_OUT_CSS } from "@/shared/lib/motion-values";
+import { useText } from "@/shared/lib/text";
+import { Check } from "@/shared/ui/icons";
+
+const GLIDE = 180;
+const UPLOAD_SETTLE_MS = GLIDE + 220;
+export const UPLOAD_BLUR_RADIUS = 24;
+
+export function useGlidingProgress(progress: number) {
+  const reducedMotion = useReducedMotion();
+  const value = useSharedValue(progress);
+  useEffect(() => {
+    value.set(reducedMotion ? progress : withTiming(progress, { duration: GLIDE, easing: Easing.linear }));
+  }, [progress, reducedMotion, value]);
+  return value;
+}
+
+function useUploadRevealStyle(progress: number) {
+  const value = useGlidingProgress(progress);
+  return useAnimatedStyle(() => ({ opacity: value.get() }));
+}
+
+export function useUploadReveal(upload: number | undefined) {
+  const [lingering, setLingering] = useState(false);
+  useEffect(() => {
+    if (upload !== undefined) {
+      setLingering(true);
+      return;
+    }
+    const timer = setTimeout(() => setLingering(false), UPLOAD_SETTLE_MS);
+    return () => clearTimeout(timer);
+  }, [upload]);
+  const shownUpload = upload ?? (lingering ? 1 : undefined);
+  return { shownUpload, revealStyle: useUploadRevealStyle(shownUpload ?? 1) };
+}
+
+const CIRCLE_SIZE = 22;
+const CIRCLE_STROKE = 2.5;
+const CIRCLE_RADIUS = (CIRCLE_SIZE - CIRCLE_STROKE) / 2;
+const CIRCLE_LENGTH = 2 * Math.PI * CIRCLE_RADIUS;
+const AnimatedCircle = Animated.createAnimatedComponent(Circle);
+const CROSSFADE: CSSTransitionProperties = {
+  transitionProperty: ["opacity", "transform"],
+  transitionDuration: 200,
+  transitionTimingFunction: EASE_OUT_CSS,
+};
+
+export function UploadProgressCircle({ progress }: { progress: number }) {
+  const { t } = useText();
+  const [accent, track] = useThemeColor(["accent", "border"]);
+  const value = useGlidingProgress(progress);
+  const done = progress >= 1;
+  const arcProps = useAnimatedProps(() => ({
+    strokeDashoffset: CIRCLE_LENGTH * (1 - value.get()),
+    strokeOpacity: value.get() > 0.002 ? 1 : 0,
+  }));
+  return (
+    <View
+      accessible
+      accessibilityRole="progressbar"
+      accessibilityLabel={done ? t("mobile.chat.upload.uploaded") : t("mobile.chat.upload.uploadingLabel")}
+      accessibilityValue={{ min: 0, max: 100, now: Math.round(progress * 100) }}
+      className="items-center justify-center"
+      style={{ width: CIRCLE_SIZE, height: CIRCLE_SIZE }}
+    >
+      <Animated.View
+        style={{ position: "absolute", opacity: done ? 0 : 1, transform: [{ scale: done ? 0.9 : 1 }], ...CROSSFADE }}
+      >
+        <Svg width={CIRCLE_SIZE} height={CIRCLE_SIZE} style={{ transform: [{ rotate: "-90deg" }] }}>
+          <Circle
+            cx={CIRCLE_SIZE / 2}
+            cy={CIRCLE_SIZE / 2}
+            r={CIRCLE_RADIUS}
+            stroke={track}
+            strokeWidth={CIRCLE_STROKE}
+            fill="none"
+          />
+          <AnimatedCircle
+            cx={CIRCLE_SIZE / 2}
+            cy={CIRCLE_SIZE / 2}
+            r={CIRCLE_RADIUS}
+            stroke={accent}
+            strokeWidth={CIRCLE_STROKE}
+            strokeLinecap="round"
+            strokeDasharray={[CIRCLE_LENGTH, CIRCLE_LENGTH]}
+            fill="none"
+            animatedProps={arcProps}
+          />
+        </Svg>
+      </Animated.View>
+      <Animated.View style={{ opacity: done ? 1 : 0, transform: [{ scale: done ? 1 : 0.9 }], ...CROSSFADE }}>
+        <Check size={16} color={String(accent)} />
+      </Animated.View>
+    </View>
+  );
+}
+
+export function TransferRing({
+  progress,
+  size,
+  color,
+  children,
+}: PropsWithChildren<{ progress: number; size: number; color: string }>) {
+  const value = useGlidingProgress(progress);
+  const radius = (size - CIRCLE_STROKE) / 2;
+  const length = 2 * Math.PI * radius;
+  const arcProps = useAnimatedProps(() => ({
+    strokeDashoffset: length * (1 - value.get()),
+    strokeOpacity: value.get() > 0.002 ? 1 : 0,
+  }));
+  const circle = { cx: size / 2, cy: size / 2, r: radius, stroke: color, strokeWidth: CIRCLE_STROKE, fill: "none" };
+  return (
+    <View className="items-center justify-center" style={{ width: size, height: size }}>
+      <Svg width={size} height={size} style={{ position: "absolute", transform: [{ rotate: "-90deg" }] }}>
+        <Circle {...circle} opacity={0.2} />
+        <AnimatedCircle {...circle} strokeLinecap="round" strokeDasharray={[length, length]} animatedProps={arcProps} />
+      </Svg>
+      {children}
+    </View>
+  );
+}

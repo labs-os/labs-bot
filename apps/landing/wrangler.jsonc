@@ -1,0 +1,29 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "openbot-landing",
+  "main": "./worker.ts",
+  "compatibility_date": "2026-08-18",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "version_metadata": { "binding": "CF_VERSION_METADATA" },
+  "services": [{ "binding": "ACCOUNT", "service": "openbot-auth-api" }],
+  "assets": { "html_handling": "drop-trailing-slash" },
+  "routes": [
+    { "pattern": "labs.sa/", "zone_name": "labs.sa" },
+    { "pattern": "labs.sa/assets/*", "zone_name": "labs.sa" },
+    { "pattern": "labs.sa/asset-history.json*", "zone_name": "labs.sa" },
+    { "pattern": "labs.sa/app-preview*", "zone_name": "labs.sa" },
+    { "pattern": "labs.sa/guides*", "zone_name": "labs.sa" },
+    { "pattern": "labs.sa/news*", "zone_name": "labs.sa" },
+    { "pattern": "labs.sa/compare*", "zone_name": "labs.sa" },
+    { "pattern": "labs.sa/providers*", "zone_name": "labs.sa" },
+    { "pattern": "labs.sa/social/*", "zone_name": "labs.sa" },
+    { "pattern": "labs.sa/favicon*", "zone_name": "labs.sa" },
+    { "pattern": "labs.sa/icon-*", "zone_name": "labs.sa" },
+    { "pattern": "labs.sa/site.webmanifest*", "zone_name": "labs.sa" },
+    { "pattern": "labs.sa/email/*", "zone_name": "labs.sa" },
+    { "pattern": "labs.sa/openbot-*", "zone_name": "labs.sa" },
+    { "pattern": "labs.sa/robots.txt*", "zone_name": "labs.sa" }
+  ]
+}

@@ -1,0 +1,31 @@
+language js(typescript)
+
+or {
+  JsxText() as $text where {
+    not $text <: r"[ \n]*",
+    $text <: r"(?s).*\p{L}.*",
+    register_diagnostic(span=$text, message="[no-hardcoded-ui-text] Render user-facing text through a catalog key with t() from useText(). See docs/i18n.md.", severity="error")
+  },
+  JsxAttribute(name=$name, initializer=$value) as $attr where {
+    $value <: JsxAttributeInitializerClause(value=or {
+      JsxString(),
+      JsxExpressionAttributeValue(expression=or {
+        JsStringLiteralExpression(),
+        JsTemplateExpression()
+      })
+    }),
+    $name <: r"(?:aria-label|title|placeholder|alt|label|description|accessibilityLabel|accessibilityHint)",
+    or {
+      $attr <: r"(?s)(?:aria-label|title|placeholder|alt|label|description|accessibilityLabel|accessibilityHint)=(?:\"[^\"]*\p{L}[^\"]*\"|'[^']*\p{L}[^']*'|\{\s*\"[^\"]*\p{L}[^\"]*\"\s*\}|\{\s*'[^']*\p{L}[^']*'\s*\})",
+      and {
+        $value <: JsxAttributeInitializerClause(value=JsxExpressionAttributeValue(expression=JsTemplateExpression(tag=., elements=$elements))),
+        $elements <: some JsTemplateChunkElement() as $chunk where { $chunk <: r"(?s).*\p{L}.*" }
+      }
+    },
+    register_diagnostic(span=$attr, message="[no-hardcoded-ui-text] Render user-facing text through a catalog key with t() from useText(). See docs/i18n.md.", severity="error")
+  },
+  JsxExpressionChild(expression=JsStringLiteralExpression()) as $child where {
+    $child <: r"(?s)\{\s*(?:\"[^\"]*\p{L}[^\"]*\"|'[^']*\p{L}[^']*')\s*\}",
+    register_diagnostic(span=$child, message="[no-hardcoded-ui-text] Render user-facing text through a catalog key with t() from useText(). See docs/i18n.md.", severity="error")
+  }
+}

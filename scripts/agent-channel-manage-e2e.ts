@@ -1,0 +1,710 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { AGENT_PROVIDERS, type ChannelMessage, isChannelChangeMarker } from "@openbot/contracts/ipc";
+import { readJsonLines } from "./complete-lines";
+import { makePass } from "./e2e-report";
+import { fakeCodexProgram } from "./provider-fakes/codex-app-server";
+import { idleAgentBrowser as browser } from "./provider-fakes/host";
+import { recordToolCall, type ToolLog, toolCallHarness } from "./provider-fakes/tool-calls";
+import { isIdle, waitFor } from "./wait-for";
+
+const OUT = resolve(import.meta.dirname, "../.openbot-build/agent-channel-manage-e2e");
+const root = await mkdtemp(join(tmpdir(), "openbot-channel-manage-"));
+const userData = join(root, "user-data");
+const home = join(root, "home");
+const fakeCodex = join(root, "codex");
+const fakeLog = join(root, "codex.jsonl");
+const inputLog = join(root, "inputs.jsonl");
+
+process.env.HOME = home;
+process.env.CODEX_HOME = join(home, ".codex");
+process.env.OPENBOT_CODEX_PATH = fakeCodex;
+mkdirSync(home, { recursive: true });
+
+const { AgentService } = await import("../src/backend/agent-service");
+const { AgentStore } = await import("../src/backend/agent-store");
+const { runCauseEffect } = await import("../src/backend/effect-boundary");
+const { MailboxStore } = await import("../src/backend/mailbox-store");
+const { OpenBotDatabase } = await import("../src/backend/openbot-database");
+
+const CALL_MARK = "CHANNEL-CALL";
+const HOLD_MARK = "HOLD-TURN\nNOW";
+const PERSON = { id: "local", name: "Alex" };
+const LIMITED = { id: "member-limited", name: "Rui" };
+let limitedVisibleAgentId = "";
+
+const FAKE_CODEX = fakeCodexProgram({
+  logPath: fakeLog,
+  callMark: CALL_MARK,
+  cases: `case "turn/start": {
+      const text = inputText(message);
+      require("node:fs").appendFileSync(${JSON.stringify(inputLog)}, JSON.stringify({ text }) + "\\n");
+      const turnId = startTurn(message);
+      if (text.includes(${JSON.stringify(HOLD_MARK)})) return;
+      const call = markedCall(text);
+      if (!call) return setTimeout(() => finish(params.threadId, turnId), 20);
+      const { __tool, ...args } = call;
+      if (args.taskId === "$CURRENT_TASK") args.taskId = (text.match(/"task":\\{[^}]*?"id":"([^"]+)"/) || [])[1];
+      return callTool(params.threadId, turnId, __tool, args);
+    }`,
+});
+
+interface ChannelToolArgs {
+  channelId?: string;
+  text?: string;
+  recipientAgentIds?: string[];
+  agentId?: string;
+  taskId?: string;
+  recipientAgentId?: string;
+  task?: string;
+  expectedResult?: string;
+  sourceMessageIds?: string[];
+  dependencies?: string[];
+  instructions?: string;
+  routineId?: string;
+  name?: string;
+  instruction?: string;
+  schedule?:
+    | { kind: "daily"; time: string }
+    | { kind: "daily"; time: string; timezone: string }
+    | { kind: "once"; date: string; time: string };
+  active?: boolean;
+  limitPolicy?: "wait" | "skip";
+}
+
+const report: {
+  calls: { name: string; turnId: string; success: boolean | null; text: string }[];
+  notes: string[];
+  checks: { name: string; passed: boolean }[];
+  passed: boolean;
+  error?: string;
+} = { calls: [], notes: [], checks: [], passed: false };
+
+const toolLogs = () => readJsonLines<ToolLog>(fakeLog);
+const turnInputs = () => readJsonLines<{ text: string }>(inputLog).map((entry) => entry.text);
+
+const pass = makePass(report.checks);
+
+await writeFile(fakeCodex, FAKE_CODEX, { mode: 0o755 });
+const database = new OpenBotDatabase(userData);
+const store = new AgentStore(userData, home, database);
+const mailbox = new MailboxStore(userData, store.sharedRoot, store.database);
+const agents = new AgentService({
+  store,
+  mailbox,
+  browser,
+  preferredProvider: "codex",
+  offProviders: AGENT_PROVIDERS.filter((provider) => provider !== "codex"),
+  timezone: () => "UTC",
+  channelPersonAgentLevel: (personId, agentId) =>
+    personId !== LIMITED.id ? "manage" : agentId === limitedVisibleAgentId ? "view" : "none",
+  channelRemotePerson: (personId) => personId === LIMITED.id,
+});
+
+const channels = () => agents.channels;
+const channelOf = (channelId: string) => channels().store.get(channelId);
+const notes = (channelId: string): ChannelMessage[] =>
+  channels()
+    .store.messages(channelId)
+    .filter((entry) => isChannelChangeMarker(entry.message));
+
+const callText = (tool: string, args: ChannelToolArgs) =>
+  `${CALL_MARK} <<ARGS${JSON.stringify({ __tool: tool, ...args })}ARGS>>`;
+
+function settled(channelId: string) {
+  return waitFor("the channel tasks to end", () =>
+    channels()
+      .store.tasks(channelId)
+      .every((task) => !["queued", "running", "waiting"].includes(task.state)),
+  );
+}
+
+const tasksOf = (channelId: string) => channels().store.tasks(channelId);
+const taskState = (channelId: string, taskId: string) => tasksOf(channelId).find((task) => task.id === taskId)?.state;
+
+const send = (channelId: string, text: string, recipientAgentId: string, person = PERSON) =>
+  runCauseEffect(
+    channels().command(
+      {
+        type: "send",
+        operationId: randomUUID(),
+        channelId,
+        text,
+        recipientAgentId,
+        replyToMessageId: null,
+        attachmentDraftIds: [],
+      },
+      person,
+    ),
+  );
+
+async function callTool(
+  name: string,
+  channelId: string,
+  recipientAgentId: string,
+  tool: string,
+  args: ChannelToolArgs,
+  person = PERSON,
+  ended: () => Promise<unknown> = () => settled(channelId),
+) {
+  const before = toolLogs().length;
+  await send(channelId, callText(tool, args), recipientAgentId, person);
+  const entry = await waitFor(`${name} tool result`, () => toolLogs()[before]);
+  await ended();
+  return recordToolCall(report.calls, name, entry);
+}
+
+const callLead = (name: string, channelId: string, leadId: string, tool: string, args: ChannelToolArgs) =>
+  callTool(name, channelId, leadId, tool, args, PERSON, () =>
+    waitFor(`the ${name} turn to end`, () =>
+      tasksOf(channelId).every(
+        (task) =>
+          task.ownerAgentId !== leadId || task.parentTaskId !== null || !["queued", "running"].includes(task.state),
+      ),
+    ),
+  );
+
+async function callFromRoutine(
+  name: string,
+  channelId: string,
+  routine: { name: string; time: string },
+  tool: string,
+  args: ChannelToolArgs,
+) {
+  const runner = agents.createChannelRoutine({
+    channelId,
+    name: routine.name,
+    instruction: callText(tool, args),
+    active: false,
+    timezone: "UTC",
+    schedule: { kind: "daily", time: routine.time },
+  });
+  const before = toolLogs().length;
+  await runCauseEffect(agents.testChannelRoutine({ channelId, routineId: runner.id }));
+  const entry = await waitFor(`the ${name} tool result`, () => toolLogs()[before]);
+  await settled(channelId);
+  return recordToolCall(report.calls, name, entry);
+}
+
+const { callFromChat } = toolCallHarness({ agents, calls: report.calls, toolLogs });
+
+function lastNote(channelId: string): ChannelMessage | undefined {
+  return notes(channelId).at(-1);
+}
+
+try {
+  await runCauseEffect(agents.initialize());
+  const create = async (name: string) => {
+    const agent = await runCauseEffect(
+      agents.createAgent({
+        name,
+        description: `${name} works in the team channel.`,
+        avatarSeed: name.toLowerCase(),
+        avatarHue: null,
+        initialMessage: "Hello.",
+      }),
+    );
+    await waitFor(`the first chat turn of ${name} to end`, () => isIdle(agents, agent.id));
+    return agent;
+  };
+  const lead = await create("Lead");
+  const tester = await create("Tester");
+  const writer = await create("Writer");
+  const channelId = randomUUID();
+  await runCauseEffect(
+    channels().command(
+      {
+        type: "save",
+        operationId: randomUUID(),
+        channelId,
+        draft: {
+          name: "team",
+          title: "",
+          instructions: "Ship the release.",
+          members: [{ agentId: lead.id }, { agentId: tester.id }],
+          leadAgentId: lead.id,
+        },
+      },
+      PERSON,
+    ),
+  );
+
+  const messagesBeforeMisaddressed = channels().store.messages(channelId).length;
+  const misaddressed = await callFromChat(
+    "send to a non-member",
+    lead.id,
+    callText("send_to_channel", {
+      channelId,
+      text: "Check the release notes.",
+      recipientAgentIds: [`${tester.id}-typo`],
+    }),
+    PERSON,
+  );
+  pass(
+    "A send_to_channel recipient that is not a member gives the reason as a failed tool result",
+    report.calls.at(-1)?.success === false && misaddressed.text.includes("Select an available member of this channel."),
+    misaddressed.text,
+  );
+  pass(
+    "A send_to_channel to a recipient that is not a member posts nothing",
+    channels().store.messages(channelId).length === messagesBeforeMisaddressed,
+  );
+
+  const added = await callTool("add member", channelId, lead.id, "channel_add_member", { agentId: writer.id });
+  pass("Adding a member succeeds", added.success, added.text);
+  pass(
+    "The channel has the new member",
+    channelOf(channelId).members.some((member) => member.agentId === writer.id),
+  );
+  const addNote = lastNote(channelId);
+  pass(
+    "A change note names the agent, the member and the person",
+    addNote?.author.kind === "agent" &&
+      addNote.author.id === lead.id &&
+      addNote.message.source === "system" &&
+      addNote.message.text === "Lead added Writer to the channel. Alex asked for it.",
+    addNote?.message.text,
+  );
+
+  const removed = await callTool("remove member", channelId, lead.id, "channel_remove_member", { agentId: tester.id });
+  pass(
+    "Removing a member succeeds",
+    removed.success && !channelOf(channelId).members.some((member) => member.agentId === tester.id),
+    removed.text,
+  );
+  pass(
+    "The removal has a note",
+    lastNote(channelId)?.message.text === "Lead removed Tester from the channel. Alex asked for it.",
+  );
+
+  const self = await callTool("remove self", channelId, lead.id, "channel_remove_member", { agentId: lead.id });
+  pass(
+    "An agent cannot remove itself",
+    !self.success &&
+      self.text.includes("cannot remove yourself") &&
+      channelOf(channelId).members.some((member) => member.agentId === lead.id),
+    self.text,
+  );
+
+  const instructions = await callTool("set instructions", channelId, lead.id, "channel_set_instructions", {
+    instructions: "Ship the release on Friday.",
+  });
+  pass(
+    "The instructions change",
+    instructions.success && channelOf(channelId).instructions === "Ship the release on Friday.",
+    instructions.text,
+  );
+  pass(
+    "The instructions change has a note",
+    lastNote(channelId)?.message.text === "Lead changed the channel instructions. Alex asked for it.",
+  );
+
+  const created = await callTool("create routine", channelId, lead.id, "channel_create_routine", {
+    name: "Standup",
+    instruction: "Each member posts what they finished yesterday.",
+    schedule: { kind: "daily", time: "09:00" },
+  });
+  const routine = agents.listChannelRoutines(channelId).find((item) => item.name === "Standup");
+  pass(
+    "The routine is created in the channel with the server timezone",
+    created.success && routine?.active === true && routine.timezone === "UTC",
+    created.text,
+  );
+  assert.ok(routine);
+  pass(
+    "The creation has a note",
+    lastNote(channelId)?.message.text === "Lead created the routine Standup. Alex asked for it.",
+  );
+  const duplicate = await callTool("duplicate routine", channelId, lead.id, "channel_create_routine", {
+    name: "standup",
+    instruction: "Again.",
+    schedule: { kind: "daily", time: "10:00" },
+  });
+  pass("A duplicate routine name is a tool failure", !duplicate.success && duplicate.text.includes("already exists"));
+  const misplaced = await callTool("misplaced timezone", channelId, lead.id, "channel_create_routine", {
+    name: "Late standup",
+    instruction: "Again.",
+    schedule: { kind: "daily", time: "10:00", timezone: "Europe/Warsaw" },
+  });
+  pass(
+    "A timezone inside the schedule is a tool failure that says where it goes",
+    !misplaced.success && misplaced.text.includes("next to schedule"),
+    misplaced.text,
+  );
+  const misplacedUpdate = await callTool("misplaced timezone update", channelId, lead.id, "channel_update_routine", {
+    routineId: routine.id,
+    schedule: { kind: "daily", time: "10:00", timezone: "Europe/Warsaw" },
+  });
+  pass(
+    "An update with a timezone inside the schedule says that the saved timezone stays",
+    !misplacedUpdate.success && misplacedUpdate.text.includes("keeps its saved timezone"),
+    misplacedUpdate.text,
+  );
+  const listed = await callTool("list routines", channelId, lead.id, "channel_list_routines", {});
+  pass("The list has the routine", listed.success && listed.text.includes(routine.id), listed.text);
+  const paused = await callTool("pause routine", channelId, lead.id, "channel_update_routine", {
+    routineId: routine.id,
+    active: false,
+  });
+  pass(
+    "The routine pauses",
+    paused.success && agents.listChannelRoutines(channelId).find((item) => item.id === routine.id)?.active === false,
+    paused.text,
+  );
+  const deleted = await callTool("delete routine", channelId, lead.id, "channel_delete_routine", {
+    routineId: routine.id,
+  });
+  pass(
+    "The routine is deleted",
+    deleted.success && !agents.listChannelRoutines(channelId).some((item) => item.id === routine.id),
+    deleted.text,
+  );
+  pass(
+    "The deletion has a note",
+    lastNote(channelId)?.message.text === "Lead deleted the routine Standup. Alex asked for it.",
+  );
+
+  const once = await callTool("one-time routine with skip", channelId, lead.id, "channel_create_routine", {
+    name: "One reminder",
+    instruction: "Remind the channel.",
+    schedule: { kind: "once", date: "2099-01-01", time: "09:00" },
+    limitPolicy: "skip",
+  });
+  const savedOnce = agents.listChannelRoutines(channelId).find((item) => item.name === "One reminder");
+  assert.ok(savedOnce, once.text);
+  const onceAgain = await callTool("one-time routine update with skip", channelId, lead.id, "channel_update_routine", {
+    routineId: savedOnce.id,
+    limitPolicy: "skip",
+  });
+  pass(
+    "The agent hears that a one-time channel routine does not keep skip",
+    [once, onceAgain].every((call) => call.success && call.text.includes("limitPolicyNote")) &&
+      savedOnce.limitPolicy === "wait",
+    onceAgain.text,
+  );
+  const repeating = await callTool("repeating routine with skip", channelId, lead.id, "channel_update_routine", {
+    routineId: savedOnce.id,
+    schedule: { kind: "daily", time: "09:00" },
+    limitPolicy: "skip",
+  });
+  pass(
+    "A repeating channel routine keeps skip, with no note",
+    repeating.success &&
+      !repeating.text.includes("limitPolicyNote") &&
+      agents.listChannelRoutines(channelId).find((item) => item.id === savedOnce.id)?.limitPolicy === "skip",
+    repeating.text,
+  );
+  await callTool("delete one-time routine", channelId, lead.id, "channel_delete_routine", { routineId: savedOnce.id });
+
+  limitedVisibleAgentId = tester.id;
+  const limited = await callTool(
+    "add for a limited member",
+    channelId,
+    lead.id,
+    "channel_add_member",
+    { agentId: tester.id },
+    LIMITED,
+  );
+  pass(
+    "A member without chat access cannot have the agent added",
+    !limited.success &&
+      limited.text.includes("cannot chat with Tester") &&
+      !channelOf(channelId).members.some((member) => member.agentId === tester.id),
+    limited.text,
+  );
+  const unseen = await callTool(
+    "remove for a limited member",
+    channelId,
+    lead.id,
+    "channel_remove_member",
+    { agentId: writer.id },
+    LIMITED,
+  );
+  pass(
+    "A member who cannot see the agent cannot have it removed",
+    !unseen.success &&
+      unseen.text.includes("is not a member") &&
+      channelOf(channelId).members.some((member) => member.agentId === writer.id),
+    unseen.text,
+  );
+  const remoteOnce = await callTool(
+    "one-time routine for a team member",
+    channelId,
+    lead.id,
+    "channel_create_routine",
+    {
+      name: "Reminder",
+      instruction: "Remind the channel.",
+      schedule: { kind: "once", date: "2099-01-01", time: "09:00" },
+    },
+    LIMITED,
+  );
+  pass(
+    "A team member's request cannot make a one-time channel routine",
+    !remoteOnce.success &&
+      remoteOnce.text.includes("one-time channel routine") &&
+      !agents.listChannelRoutines(channelId).some((item) => item.name === "Reminder"),
+    remoteOnce.text,
+  );
+
+  const noLead = await callTool("remove lead", channelId, writer.id, "channel_remove_member", { agentId: lead.id });
+  pass("Removing the lead clears the lead", noLead.success && channelOf(channelId).leadAgentId === null, noLead.text);
+
+  const soloId = randomUUID();
+  await runCauseEffect(
+    channels().command(
+      {
+        type: "save",
+        operationId: randomUUID(),
+        channelId: soloId,
+        draft: { name: "solo", title: "", instructions: "", members: [{ agentId: lead.id }], leadAgentId: lead.id },
+      },
+      PERSON,
+    ),
+  );
+  const fromRun = await callFromRoutine(
+    "routine run",
+    soloId,
+    { name: "Injected", time: "09:00" },
+    "channel_add_member",
+    { agentId: tester.id },
+  );
+  pass(
+    "A routine run cannot change the channel, and the agent gets the reason as a tool result",
+    report.calls.at(-1)?.success === false &&
+      fromRun.text.includes("Only a person's request") &&
+      channelOf(soloId).members.length === 1 &&
+      notes(soloId).length === 0,
+    fromRun.text,
+  );
+
+  pass("Each change has one note", notes(channelId).length === 11);
+  report.notes = notes(channelId).map((entry) => entry.message.text);
+
+  const workId = randomUUID();
+  await runCauseEffect(
+    channels().command(
+      {
+        type: "save",
+        operationId: randomUUID(),
+        channelId: workId,
+        draft: {
+          name: "work",
+          title: "",
+          instructions: "",
+          members: [{ agentId: lead.id }, { agentId: tester.id }, { agentId: writer.id }],
+          leadAgentId: lead.id,
+        },
+      },
+      PERSON,
+    ),
+  );
+  const cancelAsPerson = async (taskId: string) => {
+    for (const type of ["stop", "cancel"] as const)
+      await runCauseEffect(
+        channels().command(
+          { type, operationId: randomUUID(), channelId: workId, taskId, recipientAgentId: null },
+          PERSON,
+        ),
+      );
+    await settled(workId);
+  };
+  await send(workId, "Plan the launch.", lead.id);
+  await settled(workId);
+  const plan = channels()
+    .store.messages(workId)
+    .find((entry) => entry.message.text === "Plan the launch.");
+  assert.ok(plan);
+  const assigned = await callLead("assign a running subtask", workId, lead.id, "channel_assign", {
+    recipientAgentId: writer.id,
+    task: `Write the notes. ${HOLD_MARK}`,
+    expectedResult: "The notes.",
+    sourceMessageIds: [plan.id],
+  });
+  pass("The lead assigns a running subtask", assigned.success, assigned.text);
+  const s1 = await waitFor("the subtask of Writer to run", () =>
+    tasksOf(workId).find((task) => task.ownerAgentId === writer.id && task.state === "running"),
+  );
+  const r1 = s1.rootTaskId;
+  const queued = await callLead("assign a queued subtask", workId, lead.id, "channel_assign", {
+    recipientAgentId: tester.id,
+    task: "Check the notes.",
+    expectedResult: "A short check.",
+    sourceMessageIds: [plan.id],
+    dependencies: [s1.id],
+  });
+  pass("The lead assigns a queued subtask", queued.success, queued.text);
+  const s2 = tasksOf(workId).find((task) => task.ownerAgentId === tester.id && task.parentTaskId !== null);
+  assert.ok(s2);
+  const r2 = s2.rootTaskId;
+  pass("The second subtask is queued", s2.state === "queued", s2.state);
+
+  const blocked = await callLead("cancel a run that another run waits for", workId, lead.id, "channel_cancel", {
+    taskId: s1.id,
+  });
+  pass(
+    "A run that another run depends on is not cancelled",
+    blocked.success &&
+      blocked.text.includes('"accepted":false') &&
+      blocked.text.includes("depends on this run") &&
+      taskState(workId, s1.id) === "running",
+    blocked.text,
+  );
+  const fromSubtask = await callLead("cancel from a subtask id", workId, lead.id, "channel_cancel", { taskId: s2.id });
+  pass(
+    "A subtask id cancels its whole run",
+    fromSubtask.success &&
+      fromSubtask.text.includes('"accepted":true') &&
+      taskState(workId, r2) === "cancelled" &&
+      taskState(workId, s2.id) === "cancelled",
+    fromSubtask.text,
+  );
+  const fromRoot = await callLead("cancel from the root id", workId, lead.id, "channel_cancel", { taskId: r1 });
+  pass(
+    "The root id cancels the run and stops its running subtask",
+    fromRoot.success &&
+      fromRoot.text.includes('"accepted":true') &&
+      fromRoot.text.includes("running turns are stopped") &&
+      taskState(workId, r1) === "cancelled" &&
+      taskState(workId, s1.id) === "cancelled",
+    fromRoot.text,
+  );
+  await waitFor("the turn of Writer to stop", () => isIdle(agents, writer.id));
+  await send(workId, `Test the build. ${HOLD_MARK}`, tester.id);
+  const runX = await waitFor("the run of Tester to start", () =>
+    tasksOf(workId).find(
+      (task) => task.ownerAgentId === tester.id && task.parentTaskId === null && task.state === "running",
+    ),
+  );
+  const notOwned = await callLead("cancel a run of another member", workId, lead.id, "channel_cancel", {
+    taskId: runX.id,
+  });
+  pass(
+    "The lead cannot cancel a run of another member",
+    notOwned.text.includes('"accepted":false') && notOwned.text.includes("only a run that you own"),
+    notOwned.text,
+  );
+  const own = await callLead("cancel the current run", workId, lead.id, "channel_cancel", { taskId: "$CURRENT_TASK" });
+  pass(
+    "The lead cannot cancel the run of its current task",
+    own.text.includes('"accepted":false') && own.text.includes("your current task"),
+    own.text,
+  );
+  const ended = await callLead("cancel an ended run", workId, lead.id, "channel_cancel", { taskId: r1 });
+  pass(
+    "A run that ended is not cancelled again",
+    ended.text.includes('"accepted":false') && ended.text.includes("already ended"),
+    ended.text,
+  );
+  pass("The run of another member keeps running", taskState(workId, runX.id) === "running");
+  const cancelNotes = notes(workId).map((entry) => entry.message.text);
+  pass(
+    "Each cancel has one note that names the agent, the task and the person",
+    cancelNotes.length === 2 &&
+      cancelNotes.every(
+        (text) =>
+          text.startsWith("Lead cancelled the task “CHANNEL-CALL") &&
+          text.endsWith("and its subtasks. Alex asked for it."),
+      ),
+    JSON.stringify(cancelNotes),
+  );
+  report.notes.push(...cancelNotes);
+  await cancelAsPerson(runX.id);
+  pass("A person cancels the other run with the channel controls", taskState(workId, runX.id) === "cancelled");
+  const third = await callLead("assign a subtask that a person cancels", workId, lead.id, "channel_assign", {
+    recipientAgentId: writer.id,
+    task: `Draft the summary. ${HOLD_MARK}`,
+    expectedResult: "The summary.",
+    sourceMessageIds: [plan.id],
+  });
+  pass("The lead assigns a subtask that a person cancels", third.success, third.text);
+  const s3 = await waitFor("the new subtask of Writer to run", () =>
+    tasksOf(workId).find((task) => task.ownerAgentId === writer.id && task.state === "running"),
+  );
+  await cancelAsPerson(s3.id);
+  const inputsBefore = turnInputs().length;
+  await callLead("read the channel after a cancel", workId, lead.id, "channel_history", {});
+  const leadFacts = turnInputs()
+    .slice(inputsBefore)
+    .flatMap((text) => text.split("\n\n"))
+    .find((part) => part.startsWith("{") && part.includes(`"agentId":${JSON.stringify(lead.id)}`));
+  const stopped: { id: string; state: string }[] = leadFacts ? (JSON.parse(leadFacts).stoppedTasks ?? []) : [];
+  const stoppedState = (taskId: string) => stopped.find((item) => item.id === taskId)?.state;
+  pass(
+    "The next packet of the lead names the run that a person cancelled, and not the run of another member",
+    stoppedState(s3.rootTaskId) === "cancelled" &&
+      stoppedState(s3.id) === "cancelled" &&
+      stoppedState(runX.id) === undefined,
+    JSON.stringify(stopped),
+  );
+  const fourth = await callLead("assign a subtask for a retried cancel", workId, lead.id, "channel_assign", {
+    recipientAgentId: writer.id,
+    task: `Check the summary. ${HOLD_MARK}`,
+    expectedResult: "The check.",
+    sourceMessageIds: [plan.id],
+  });
+  pass("The lead assigns a subtask for a retried cancel", fourth.success, fourth.text);
+  const s4 = await waitFor("the subtask of Writer for the retried cancel to run", () =>
+    tasksOf(workId).find((task) => task.ownerAgentId === writer.id && task.state === "running"),
+  );
+  await send(workId, `Wait. ${HOLD_MARK}`, lead.id);
+  const held = await waitFor("the held turn of the lead", () =>
+    channels()
+      .store.assignments(workId)
+      .find((item) => item.agentId === lead.id && item.state === "running" && item.turnId),
+  );
+  const notesBeforeRetry = notes(workId).length;
+  const retried = await Promise.all(
+    [0, 1].map(() =>
+      runCauseEffect(
+        channels().tool(workId, lead.id, held.turnId ?? "", "call-retry", "channel_cancel", { taskId: s4.id }),
+      ),
+    ),
+  );
+  await waitFor("the Writer turn of the retried cancel to stop", () =>
+    channels()
+      .store.assignments(workId)
+      .every((item) => item.taskId !== s4.id || !["starting", "running", "queued"].includes(item.state))
+      ? true
+      : undefined,
+  );
+  pass(
+    "A retried cancel is accepted twice, cancels the run once, and stops its turn",
+    retried.every((result) => JSON.stringify(result).includes('"accepted":true')) &&
+      taskState(workId, s4.id) === "cancelled" &&
+      notes(workId).length === notesBeforeRetry + 1,
+    JSON.stringify(retried),
+  );
+  await cancelAsPerson(held.taskId);
+
+  const cancelRun = await callFromRoutine(
+    "routine cancel",
+    soloId,
+    { name: "Cancel", time: "10:00" },
+    "channel_cancel",
+    { taskId: "$CURRENT_TASK" },
+  );
+  pass(
+    "A routine run cannot cancel a run, and the agent gets the reason as a tool result",
+    report.calls.at(-1)?.success === false &&
+      cancelRun.text.includes("Only a person's request in this channel can cancel a run") &&
+      notes(soloId).length === 0,
+    cancelRun.text,
+  );
+  report.passed = true;
+} catch (error) {
+  report.error = error instanceof Error ? (error.stack ?? error.message) : String(error);
+  process.exitCode = 1;
+} finally {
+  await runCauseEffect(agents.stop()).catch(() => {});
+  database.close();
+  mkdirSync(OUT, { recursive: true });
+  writeFileSync(join(OUT, "report.json"), `${JSON.stringify(report, null, 2)}\n`);
+  await rm(root, { recursive: true, force: true });
+  process.stdout.write(`${report.passed ? "PASS" : "FAIL"} ${join(OUT, "report.json")}\n`);
+  if (report.error) process.stdout.write(`${report.error}\n`);
+}

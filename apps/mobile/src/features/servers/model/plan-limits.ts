@@ -1,0 +1,221 @@
+import {
+  type AccountUsageMoneyKind,
+  type AgentProviderId,
+  agentProviderName,
+  showsAccountUsage,
+} from "@openbot/contracts/ipc";
+import {
+  type JoinedLoginRow,
+  joinSharedLoginRows,
+  type PlanLimitListedWindow,
+  type PlanLimitRow,
+  type PlanLimits,
+  type PlanLimitWindow,
+  planLimitRows,
+  planLimitWindowKind,
+  sharedLoginAccountId,
+  USAGE_READ_FAILED_CAUSE_TEXT,
+  type UsageReadingAge,
+} from "@openbot/team-client/plan-limits";
+import { useQuery } from "@tanstack/react-query";
+import { useEffect, useMemo } from "react";
+import { useMobileSession, useQueryScope } from "@/features/auth/context/mobile-session-context";
+import { savedPlanLimits, savePlanLimits } from "@/features/servers/model/plan-limits-file";
+import { providerAccountName } from "@/features/servers/model/provider-account-name";
+import { isProviderKeyAccount } from "@/features/servers/model/provider-admin";
+import {
+  useMobileWorkspaceActions,
+  useMobileWorkspaceSelector,
+} from "@/features/workspace/context/mobile-workspace-context";
+import { queryKeys } from "@/features/workspace/model/query-keys";
+import type { MobileText } from "@/shared/lib/text";
+
+type Translate = MobileText["t"];
+
+const PLAN_LIMITS_REFRESH_MS = 5 * 60_000;
+
+export function usePlanLimits(serverId: string, { poll = true }: { poll?: boolean } = {}) {
+  const workspace = useMobileWorkspaceActions();
+  const queryScope = useQueryScope();
+  const { session } = useMobileSession();
+  const account = session ? `${session.apiUrl}:${session.user.id}` : null;
+  const online = useMobileWorkspaceSelector(
+    (current) => current.servers.find((server) => server.id === serverId)?.state === "online",
+  );
+  const accounts = useMobileWorkspaceSelector((current) => current.canManageProviderAccounts(serverId));
+  const limits = useQuery({
+    queryKey: queryKeys.planLimits(queryScope, serverId),
+    queryFn: () => workspace.loadPlanLimits(serverId, accounts),
+    enabled: online,
+    initialData: () => (account ? savedPlanLimits(account, serverId) : undefined),
+    initialDataUpdatedAt: 0,
+    ...(poll ? { refetchInterval: PLAN_LIMITS_REFRESH_MS } : { staleTime: Number.POSITIVE_INFINITY }),
+    retry: false,
+  });
+  const reading = poll && limits.dataUpdatedAt > 0 ? limits.data : undefined;
+  useEffect(() => {
+    if (account && reading) savePlanLimits(account, serverId, reading);
+  }, [account, serverId, reading]);
+  const rows = useMemo(
+    () => planLimitAccountRows(limits.data?.usage, limits.data?.accounts ?? null, { kind: "live", nowMs: Date.now() }),
+    [limits.data],
+  );
+  const notReported = useMemo(
+    () => (accounts ? planLimitsNotReported(limits.data?.accounts ?? null, rows) : []),
+    [accounts, limits.data, rows],
+  );
+  return {
+    rows,
+    notReported,
+    usage: limits.data?.usage ?? null,
+    accounts: limits.data?.accounts ?? null,
+    online,
+    loading: online && limits.isPending,
+  };
+}
+
+function accountsOf(accounts: PlanLimits["accounts"], provider: AgentProviderId) {
+  return accounts?.find((entry) => entry.provider === provider)?.accounts ?? [];
+}
+
+export function planLimitAccountRows(
+  usage: PlanLimits["usage"] | undefined,
+  accounts: PlanLimits["accounts"],
+  age: UsageReadingAge,
+): JoinedLoginRow<PlanLimitRow>[] {
+  return joinSharedLoginRows(planLimitRows(usage), age, (provider) =>
+    sharedLoginAccountId(accountsOf(accounts, provider)),
+  );
+}
+
+function planLimitsNotReported(accounts: PlanLimits["accounts"], rows: readonly PlanLimitRow[]): AgentProviderId[] {
+  return (accounts ?? []).flatMap(({ provider, accounts: list }) =>
+    !showsAccountUsage(provider) &&
+    !rows.some((row) => row.provider === provider) &&
+    list.some((account) => account.state === "connected" && !isProviderKeyAccount(provider, account.id))
+      ? [provider]
+      : [],
+  );
+}
+
+export function planLimitName(row: PlanLimitRow, accounts: PlanLimits["accounts"], t: Translate): string {
+  const provider = agentProviderName(row.provider);
+  const list = accountsOf(accounts, row.provider);
+  if (list.length < 2) return provider;
+  const index = row.accountId === null ? 0 : list.findIndex((account) => account.id === row.accountId);
+  const account = list[index];
+  return account ? `${provider} · ${providerAccountName(t, account, index, list)}` : provider;
+}
+
+export function planLimitSameAccountText(
+  row: JoinedLoginRow<PlanLimitRow>,
+  accounts: PlanLimits["accounts"],
+  t: Translate,
+): string | null {
+  const list = accountsOf(accounts, row.provider);
+  const joined = row.joinedAccountId;
+  const index =
+    joined !== undefined
+      ? list.findIndex((account) => account.id === joined)
+      : row.accountId !== null && sharedLoginAccountId(list) === row.accountId
+        ? 0
+        : -1;
+  const other = list[index];
+  return other ? t("mobile.server.planLimits.sameAccount", { name: providerAccountName(t, other, index, list) }) : null;
+}
+
+function sortRemainingPercent(row: PlanLimitRow): number {
+  return row.unavailable ? 101 : row.remainingPercent;
+}
+
+export function lowestPlanLimitsFirst<Row extends PlanLimitRow>(rows: readonly Row[]): Row[] {
+  return [...rows].sort((left, right) => sortRemainingPercent(left) - sortRemainingPercent(right));
+}
+
+export function planLimitUnavailableText(row: PlanLimitRow, t: Translate): string {
+  if (row.readFailedCause)
+    return t(USAGE_READ_FAILED_CAUSE_TEXT[row.readFailedCause], { provider: agentProviderName(row.provider) });
+  return row.unavailable === "readFailed"
+    ? t("mobile.server.planLimits.readFailed")
+    : t("mobile.server.planLimits.notReported");
+}
+
+function ringRemainingPercent(row: PlanLimitRow): number {
+  return row.windows.length > 0 ? row.remainingPercent : -1;
+}
+
+export function mostLeftAccountPerProvider(rows: readonly PlanLimitRow[]): PlanLimitRow[] {
+  const best = new Map<AgentProviderId, PlanLimitRow>();
+  for (const row of rows) {
+    const current = best.get(row.provider);
+    if (!current || ringRemainingPercent(row) > ringRemainingPercent(current)) best.set(row.provider, row);
+  }
+  return lowestPlanLimitsFirst([...best.values()]);
+}
+
+const MONEY_LABELS = {
+  balance: "mobile.server.planLimits.money.balance",
+  spentThisMonth: "mobile.server.planLimits.money.spentThisMonth",
+} as const satisfies Record<AccountUsageMoneyKind, string>;
+
+export function planLimitMoney(row: PlanLimitRow, { t, format }: Pick<MobileText, "t" | "format">) {
+  return row.money.map((money) => ({
+    label: t(MONEY_LABELS[money.kind]),
+    amount: format.number(money.amount, { style: "currency", currency: money.currency }),
+  }));
+}
+
+export const PLAN_LIMIT_RESET_FORMAT: Intl.DateTimeFormatOptions = {
+  month: "short",
+  day: "numeric",
+  hour: "numeric",
+  minute: "2-digit",
+};
+
+export function planLimitResetDate(window: Pick<PlanLimitWindow, "resetsAt">): Date | null {
+  if (window.resetsAt === null) return null;
+  const date = new Date(window.resetsAt * 1_000);
+  return date.getTime() > Date.now() ? date : null;
+}
+
+export function planLimitWindowKey(window: PlanLimitWindow, index: number): string {
+  return `${index}-${window.durationMins ?? "limit"}`;
+}
+
+export function planLimitListedWindowLabel(window: PlanLimitListedWindow, t: Translate): string {
+  switch (window.pool) {
+    case "total":
+      return t("mobile.server.planLimits.window.total");
+    case "cursorModels":
+      return t("mobile.server.planLimits.window.cursorModels");
+    case "otherModels":
+      return t("mobile.server.planLimits.window.otherModels");
+  }
+  const label = planLimitWindowLabel(window.durationMins, t);
+  if (window.group === null)
+    return planLimitWindowKind(window.durationMins).kind === "limit"
+      ? label
+      : t("mobile.agent.runtime.usageLimitWindow", { window: label });
+  if (window.group.windowCount === 1) return window.group.name;
+  return t("mobile.server.planLimits.window.group", { group: window.group.name, window: label });
+}
+
+export function planLimitWindowLabel(durationMins: number | null, t: Translate): string {
+  const window = planLimitWindowKind(durationMins);
+  switch (window.kind) {
+    case "limit":
+      return t("mobile.server.planLimits.window.limit");
+    case "weekly":
+      return t("mobile.server.planLimits.window.weekly");
+    case "monthly":
+      return t("mobile.server.planLimits.window.monthly");
+    case "daily":
+      return t("mobile.server.planLimits.window.daily");
+    case "fiveHour":
+      return t("mobile.server.planLimits.window.fiveHour");
+    case "hours":
+      return t("mobile.server.planLimits.window.hours", { count: window.hours });
+    case "minutes":
+      return t("mobile.server.planLimits.window.minutes", { minutes: window.minutes });
+  }
+}

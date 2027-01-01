@@ -1,0 +1,1364 @@
+import {
+  type AgentProviderId,
+  agentSteersTurns,
+  isFreeOpencodeModel,
+  isKnownAgentProvider,
+  OPENCODE_RECOMMENDED_FREE_MODELS,
+} from "@openbot/contracts/agent-providers";
+import { supportedAttachmentExtensions } from "@openbot/contracts/attachment-files";
+import {
+  type AccountUsageLimit,
+  type AgentModelChoice,
+  type AgentWait,
+  type ClientAgentModelOption,
+  CUSTOM_PROVIDER_DEFAULT_INPUTS,
+  CUSTOM_PROVIDER_INPUT_KINDS,
+  type CustomProviderModel,
+  type CustomProviderSummary,
+  canPreviewAttachment,
+  customProviderOfModel,
+  DEFAULT_CUSTOM_PROVIDER_HARNESS,
+  DEFAULT_PROVIDER_ACCOUNT_ID,
+  localVoiceModelBytes,
+  type QueueDelivery,
+  type QueueSnapshot,
+  queueHoldWorker,
+  routineRunsTurn,
+  savedCustomModelId,
+} from "@openbot/contracts/ipc";
+import {
+  TEAM_ANY_FILE_ATTACHMENTS_CAPABILITY,
+  TEAM_EML_ATTACHMENTS_CAPABILITY,
+  TEAM_MEDIA_ATTACHMENTS_CAPABILITY,
+  TEAM_MP4_ATTACHMENTS_CAPABILITY,
+  TEAM_SVG_ATTACHMENTS_CAPABILITY,
+  TEAM_ZIP_ATTACHMENTS_CAPABILITY,
+} from "@openbot/contracts/team-protocol/current";
+import { sourceText } from "@openbot/i18n/source";
+import { spentUsageWindow } from "@openbot/team-client/plan-limits";
+import { Button, buttonVariants, CopyButton, DropdownMenu, Input, toast } from "@openbot/ui";
+import { findModelOption } from "@openbot/ui/components/provider-accounts";
+import { splitServiceName } from "@openbot/ui/components/provider-model-options";
+import { AwaitingReplies } from "@openbot/ui/features/conversation/AwaitingReplies";
+import { ComposerAddMenu } from "@openbot/ui/features/conversation/ComposerAddMenu";
+import { ComposerAttachmentRow } from "@openbot/ui/features/conversation/ComposerAttachmentRow";
+import { ComposerEditor } from "@openbot/ui/features/conversation/ComposerEditor";
+import { ComposerErrorBanner } from "@openbot/ui/features/conversation/ComposerErrorBanner";
+import {
+  ComposerNotice,
+  ComposerSignInNotice,
+  ComposerUpdateNotice,
+  ComposerUsageLimitNotice,
+} from "@openbot/ui/features/conversation/ComposerNotice";
+import { ComposerReplyPreview } from "@openbot/ui/features/conversation/ComposerReplyPreview";
+import {
+  ComposerSendControl,
+  type ComposerSendVoice,
+  ComposerVoiceCallButton,
+} from "@openbot/ui/features/conversation/ComposerSendControl";
+import { ComposerStackCard } from "@openbot/ui/features/conversation/ComposerStackCard";
+import {
+  ComposerCompactionNotice,
+  ContextUsageMeter,
+  contextUsageView,
+} from "@openbot/ui/features/conversation/ContextUsage";
+import { type OpenWaitItem, OpenWaits } from "@openbot/ui/features/conversation/OpenWaits";
+import { SpeakingBar } from "@openbot/ui/features/conversation/SpeakingBar";
+import { localizeTeammateAnswer, teammateTurnIds } from "@openbot/ui/features/conversation/teammate-reply-labels";
+import { ComposerVoiceControls, voicePlaceholder } from "@openbot/ui/features/conversation/VoiceRecordingMorph";
+import { useText } from "@openbot/ui/text";
+import { usesTouchLayout } from "@openbot/ui/utils";
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  createStore,
+  For,
+  Loading,
+  lazy,
+  Show,
+  snapshot,
+  untrack,
+} from "solid-js";
+import { reportErrorBanner, reportNotification } from "../../error-reports";
+import { deviceSendShortcut, sendShortcutAriaKey, sendShortcutHintKey } from "../../send-shortcut-preference";
+import { readableAgentError } from "../agents/agent-error-text";
+import { customProviderRestartMessage } from "../custom-providers/custom-provider-restart";
+import { screenAskForChat } from "../screen-ask/screen-ask-preference";
+import { ensureMarketplacePlugins, marketplacePluginsForServer } from "../settings/marketplace-plugin-source";
+import { speechReading } from "../speech/speech-playback";
+import { stopSpokenReply } from "../speech/speech-replies";
+import { copyComposerSelection, pasteComposerCopy } from "./composer-clipboard";
+import { createComposerResize } from "./composer-resize";
+import { useConversationController } from "./conversation-controller-context";
+import { composerDraftKey } from "./conversation-keys";
+import { useConversationViewScope } from "./conversation-scope";
+import { appsToConnect, conversationMacAppsUnavailable } from "./marketplace-app-state";
+import { suggestionForLatestTurn } from "./prompt-suggestions";
+import { isMissingAttachmentUpload } from "./restored-draft-attachments";
+import { composerUploadFiles } from "./stores/attachment-upload-store";
+import { conversationOwnerId, currentConversationTarget } from "./stores/composer-store";
+import type { KeptVoiceRecording } from "./stores/voice-store";
+import { VoiceLanguageChoice } from "./VoiceLanguageChoice";
+
+const [dismissedCompactions, setDismissedCompactions] = createSignal<Record<string, string>>({});
+const [dismissedUsageLimits, setDismissedUsageLimits] = createStore<Record<string, Record<string, string>>>({});
+
+export function ConversationComposer() {
+  const {
+    agentReady,
+    sendsLater,
+    providerUpdateRequired,
+    attachmentAction,
+    attachmentBusy,
+    uploadFailed,
+    currentUploads,
+    removeUpload,
+    retryUpload,
+    awaitingReplies,
+    dismissAwaitingReplies,
+    shownTeammateThread,
+    toggleTeammateThread,
+    stopAwaitingReply,
+    openWaitingAgent,
+    composerFocusRequest,
+    composerHasContent,
+    currentChatConversationKey,
+    currentChatError,
+    currentChatErrorReference,
+    currentChatErrorRun,
+    currentChatErrorLink,
+    currentChatErrorDetails,
+    currentChatErrorNotice,
+    currentChatErrorCompactionRefusal,
+    currentChatErrorRetry,
+    currentKeptRecording,
+    retryKeptRecording,
+    chooseOtherLanguage,
+    currentRetryModels,
+    currentRetriedTurn,
+    retryingTurn,
+    retryTurnCall,
+    retryCurrentTurn,
+    dismissRetriedTurn,
+    currentDraft,
+    dismissCurrentChatErrors,
+    installedSkills,
+    installedSkillsLoadFailed,
+    mcpServers,
+    editQueuedMessage,
+    cancelQueuedMessageEdit,
+    editingDeliveryId,
+    editingPendingSave,
+    openAttachmentPicker,
+    pasteFiles,
+    presentedQueueDeliveries,
+    previewAttachment,
+    openExternalMessageUrl,
+    props,
+    quoteRequest,
+    openQuote,
+    taggableBrowserTabs,
+    taggableThreads,
+    openTaggedReference,
+    queuePanelVisible,
+    queueOpen,
+    queueWait,
+    renderedQueueDeliveries,
+    releaseCutAttachments,
+    removeAttachment,
+    reorderPresentedQueue,
+    replyTarget,
+    setComposerFocusRequest,
+    setAttachmentPickerElement,
+    setShowComposerActions,
+    showComposerActions,
+    startVoiceRecording,
+    stopVoiceRecording,
+    cancelVoiceRecording,
+    voiceDownloading,
+    submitComposer,
+    steerComposer,
+    composerAnswersPrompt,
+    composerAnswerStep,
+    submitting,
+    rowDraftAttachments,
+    currentPastePreviews,
+    updateCurrentDraft,
+    updateTeamTyping,
+    voiceElapsedSeconds,
+    voiceLevels,
+    shownVoiceStopNotice,
+    dismissVoiceStopNotice,
+    voiceLanguageNotice,
+    dismissVoiceLanguageNotice,
+    gptLiveVoiceNotice,
+    dismissGptLiveVoiceNotice,
+    turnOnGptLiveVoice,
+    chooseOtherVoiceLanguage,
+    voiceLiveText,
+    voiceLivePreview,
+    voicePhase: sharedVoicePhase,
+    voiceThreadKey,
+    voiceModelProgress,
+    sideQuestionAvailable,
+    openSideQuestion,
+    voiceConversationAvailable,
+    offersGptLiveCall,
+    voiceConversationOpen,
+    mainVoiceConversationOpen,
+    toggleVoiceConversation,
+    channel,
+    providerSilentMinutes,
+    silentTurn,
+    retryTurn,
+    providerOffline,
+    agentProviderName,
+    sideThreadOpen,
+    canTeachBrowserTask,
+    openBrowserTeach,
+    settingsProvider,
+    settingsModel,
+    selectAndConfirmModel,
+    startNewMainChat,
+  } = useConversationViewScope();
+  const { t, format, errorMessage, sourceText: localizeSourceText } = useText();
+  const connectableApps = createMemo(
+    () => {
+      if (!props.onOpenMarketplaceApp || channel) return [];
+      void ensureMarketplacePlugins();
+      return appsToConnect({
+        connectors: props.connectors,
+        plugins: marketplacePluginsForServer(props.server),
+        mcpServers: mcpServers(),
+        macAppsUnavailable: conversationMacAppsUnavailable(props),
+        t,
+      });
+    },
+    { lazy: true },
+  );
+  const languageNoticeText = (kind: "dictation" | "live") =>
+    kind === "live"
+      ? t("composer.voice.liveLanguageNotice")
+      : t("composer.voice.languageNotice", { size: format.fileSize(localVoiceModelBytes("tinyasr")) });
+  const connectApp = (appId: string) => props.onOpenMarketplaceApp?.({ appId, connect: true });
+  const voicePhase = () => (voiceThreadKey() === undefined ? sharedVoicePhase() : "idle");
+  const voiceStatusText = () => {
+    const key = voicePlaceholder(voicePhase(), voiceLivePreview());
+    return key ? t(key) : undefined;
+  };
+  const threadVoiceBusy = () => voiceThreadKey() !== undefined && sharedVoicePhase() !== "idle";
+  const messageLabel = () =>
+    channel
+      ? t("channel.composer.placeholder", { name: channel.name() })
+      : props.agent?.name
+        ? t("composer.placeholder.message", { name: props.agent.name })
+        : t("composer.placeholder.messageAgent");
+  const [skillPickerRequest, setSkillPickerRequest] = createSignal(0);
+  const pickSkill = () => (channel ? undefined : () => setSkillPickerRequest((current) => current + 1));
+  const teachTask = () => (channel || !canTeachBrowserTask() ? undefined : () => void openBrowserTeach());
+  const screenMode = () => (channel ? undefined : screenAskForChat(props.server?.id, props.agent?.id, "quick"));
+  const askScreen = () => (channel ? undefined : screenAskForChat(props.server?.id, props.agent?.id));
+  const askSideQuestion = () => {
+    if (channel || !sideQuestionAvailable()) return undefined;
+    return () => {
+      const draft = currentDraft();
+      const text = draft.attachments.length === 0 ? draft.text : "";
+      if (text) updateCurrentDraft({ text: "" });
+      openSideQuestion(text);
+    };
+  };
+  const callVoice = (): ComposerSendVoice | undefined => {
+    if (!(props.agent || channel) || voicePhase() === "recording") return undefined;
+    if (!voiceConversationAvailable() && !offersGptLiveCall()) return undefined;
+    return mainVoiceConversationOpen() ? "end" : "start";
+  };
+  const callBlocked = () =>
+    callVoice() === "start" && (!agentReady() || Boolean(providerUpdateRequired()) || sharedVoicePhase() !== "idle");
+  const gptLiveCallBlocked = () => callVoice() !== "start" || callBlocked();
+  const savePending = () => Boolean(editingDeliveryId() && editingPendingSave());
+  const uploadFiles = createMemo(() => composerUploadFiles(currentUploads()));
+  const composerAttachmentRow = () =>
+    rowDraftAttachments().length > 0 || currentPastePreviews().length > 0 || uploadFiles().length > 0;
+  const composerResize = createComposerResize({
+    full: () => currentDraft().text.includes("\n") || composerAttachmentRow(),
+    empty: () => currentDraft().text.length === 0,
+    conversationKey: () => currentChatConversationKey() ?? "",
+  });
+  const editorLocked = () =>
+    !agentReady() &&
+    !sendsLater() &&
+    !((props.agent || channel) && (props.agentStatus.phase === "starting" || props.agentStatus.phase === "restarting"));
+  const queueOwner = () => {
+    const target = currentConversationTarget(props);
+    return target && `${target.serverId}:${target.agentId}`;
+  };
+  const controller = useConversationController();
+  const feedbackFix = () => {
+    const target = currentConversationTarget(props);
+    if (!target || channel) return undefined;
+    const fix = controller.feedbackFixes()[composerDraftKey(target)];
+    return fix && currentDraft().text.trim() ? { target, fix } : undefined;
+  };
+  const promptSuggestion = () => {
+    const key = currentChatConversationKey();
+    if (
+      !key ||
+      channel ||
+      props.activeTurnId ||
+      !agentReady() ||
+      replyTarget() ||
+      composerAnswersPrompt() ||
+      editingDeliveryId() ||
+      voicePhase() !== "idle"
+    )
+      return null;
+    return suggestionForLatestTurn(controller.promptSuggestions[key], props.messages);
+  };
+  const dismissPromptSuggestion = () => {
+    const key = currentChatConversationKey();
+    if (key) controller.clearPromptSuggestion(key);
+  };
+  createEffect(currentChatConversationKey, (key) => {
+    if (!key) return;
+    return () => controller.clearPromptSuggestion(key);
+  });
+  const awaitingVisible = () => awaitingReplies().length > 0;
+  const waitItems = createMemo(() => openWaitItems(props.waits ?? [], props.queue));
+  const waitsVisible = () => waitItems().length > 0 && Boolean(props.onCancelWait);
+  const queueRows = () => (queueOpen() ? presentedQueueDeliveries() : renderedQueueDeliveries());
+  const voiceAvailable = () => !props.runtime || props.runtime.dictation === true;
+  const speaking = () => {
+    const reading = speechReading();
+    return reading &&
+      reading.agentId === conversationOwnerId(props) &&
+      reading.serverId === (props.server?.id ?? "local") &&
+      !voiceConversationOpen()
+      ? reading
+      : null;
+  };
+  const awaitingSpeech = () => {
+    const current = speaking();
+    return current !== null && current.waiting && !current.paused;
+  };
+  const speakingAgent = () => (channel ? channel.voiceAgent() : props.agent);
+  const context = () =>
+    props.contextState?.agentId === props.agent?.id && props.contextState?.threadId === props.agent?.threadId
+      ? props.contextState
+      : undefined;
+  const newChat = () => {
+    const start = startNewMainChat();
+    return props.agent && start ? { agent: props.agent, start, working: Boolean(props.activeTurnId) } : undefined;
+  };
+  const compactBusy = () =>
+    props.activeTurnId ? "working" : props.queue?.deliveries.some(isOpenDelivery) ? "queued" : undefined;
+  const newChatMenuItem = () => {
+    const action = newChat();
+    return action && { ...action, disabled: context()?.compaction?.status === "running" };
+  };
+  const compaction = () => {
+    const value = context()?.compaction;
+    return value && value.id !== dismissedCompactions()[currentChatConversationKey() ?? ""] ? value : null;
+  };
+  createEffect(
+    () => {
+      const failed = compaction();
+      return failed?.status === "failed" && currentChatErrorCompactionRefusal()
+        ? { chat: currentChatConversationKey() ?? "", id: failed.id }
+        : null;
+    },
+    (explained) => {
+      if (explained) setDismissedCompactions((current) => ({ ...current, [explained.chat]: explained.id }));
+    },
+  );
+
+  const signInRequired = createMemo(() => {
+    const provider = props.agent?.provider;
+    if (!provider || !props.onSignInProvider) return null;
+    if (provider === "opencode") return null;
+    const status = props.agentStatus.providers?.find((item) => item.id === provider);
+    return status?.state === "sign-in-required" ? status : null;
+  });
+  const updateOpenCodeKey = () => {
+    if (props.agent?.provider !== "opencode") return undefined;
+    const error = currentChatError();
+    const keyError = (["error.provider.opencodeKeyExpired", "error.provider.opencodeKeyRefused"] as const).some(
+      (key) => error === localizeSourceText(sourceText(key)),
+    );
+    return keyError ? props.onManageProviders : undefined;
+  };
+  const errorBannerHasAction = () =>
+    Boolean(updateOpenCodeKey() || currentChatErrorRetry() || currentChatErrorLink() || currentChatErrorDetails());
+  const modelNameOf = (choice: AgentModelChoice) =>
+    findModelOption(props.modelOptions, props.agentStatus.providers, choice.provider, choice.model)?.name ??
+    choice.model;
+  const chatErrorTitle = () => {
+    const retry = currentChatErrorRetry();
+    if (!retry || retry.offer.cause === "sign-in") return currentChatErrorRun() ?? undefined;
+    return t("chat.retry.title", {
+      provider: retry.provider ?? t("chat.activity.retryProviderFallback"),
+      count: retry.offer.attempts,
+    });
+  };
+  const retriedText = () => {
+    const retried = currentRetriedTurn();
+    if (!retried) return null;
+    return retried.model ? t("chat.retry.retriedOn", { model: modelNameOf(retried.model) }) : t("chat.retry.retried");
+  };
+  const retryActions = (models: readonly AgentModelChoice[]) => (
+    <>
+      <Button
+        variant="outline"
+        size="sm"
+        type="button"
+        loading={retryingTurn()}
+        loadingLabel={t("chat.retry.pending")}
+        onClick={() => void retryCurrentTurn()}
+      >
+        {t("common.retry")}
+      </Button>
+      <Show when={models.length === 1 ? models[0] : undefined}>
+        {(model) => (
+          <Button
+            variant="outline"
+            size="sm"
+            type="button"
+            disabled={retryingTurn()}
+            onClick={() => void retryCurrentTurn(model())}
+          >
+            {t("chat.retry.retryOn", { model: modelNameOf(model()) })}
+          </Button>
+        )}
+      </Show>
+      <Show when={models.length > 1}>
+        <DropdownMenu.Root placement="top-end">
+          <DropdownMenu.Trigger class={buttonVariants({ variant: "outline", size: "sm" })} disabled={retryingTurn()}>
+            {t("chat.retry.retryOnMenu")}
+          </DropdownMenu.Trigger>
+          <DropdownMenu.Portal>
+            <DropdownMenu.Content>
+              <For each={models}>
+                {(model) => (
+                  <DropdownMenu.Item onSelect={() => void retryCurrentTurn(model)}>
+                    {modelNameOf(model)}
+                  </DropdownMenu.Item>
+                )}
+              </For>
+            </DropdownMenu.Content>
+          </DropdownMenu.Portal>
+        </DropdownMenu.Root>
+      </Show>
+    </>
+  );
+  const errorInChat = (error: string) => {
+    for (let index = props.messages.length - 1; index >= 0; index -= 1) {
+      const message = props.messages[index];
+      if (message?.author === "you") return false;
+      const marker = message?.actionMarker;
+      if (
+        ((marker?.kind === "sign-in-failure" && !currentChatErrorRetry()) ||
+          (marker?.kind === "no-answer" && !errorBannerHasAction())) &&
+        readableAgentError(marker.text) === error
+      )
+        return true;
+    }
+    return false;
+  };
+  const keptRecordingActions = (kept: KeptVoiceRecording) => {
+    const step = kept.otherLanguage;
+    const progress = step?.phase === "downloading" ? step.progress : null;
+    const busy = () => sharedVoicePhase() !== "idle";
+    return (
+      <div class="composer-notice-actions">
+        <Show when={step?.phase === "offered"}>
+          <VoiceLanguageChoice disabled={busy()} onChoose={(language) => void chooseOtherLanguage(kept, language)} />
+        </Show>
+        <Button
+          variant="outline"
+          size="sm"
+          type="button"
+          disabled={busy() || step?.phase === "downloading"}
+          aria-label={progress === null ? undefined : t("composer.voice.preparing")}
+          onClick={() => void retryKeptRecording(kept)}
+        >
+          {progress === null ? t("common.tryAgain") : t("composer.voice.progress", { progress: Math.round(progress) })}
+        </Button>
+      </div>
+    );
+  };
+  const otherLanguageOfferText = () =>
+    currentKeptRecording()?.otherLanguage?.phase === "offered"
+      ? t("composer.voice.otherLanguageOffer", { size: format.fileSize(localVoiceModelBytes("tinyasr")) })
+      : undefined;
+  const errorBannerAction = () => {
+    if (currentChatErrorRetry()) return retryActions(currentRetryModels());
+    const kept = currentKeptRecording();
+    if (kept) return keptRecordingActions(kept);
+    const updateKey = updateOpenCodeKey();
+    if (updateKey)
+      return (
+        <Button variant="outline" size="sm" type="button" onClick={(event) => updateKey(event.currentTarget)}>
+          {t("composer.updateKey.action")}
+        </Button>
+      );
+    const link = currentChatErrorLink();
+    if (link)
+      return (
+        <Button
+          variant="outline"
+          size="sm"
+          type="button"
+          onClick={() => void openExternalMessageUrl(link, { ownBrowser: true })}
+        >
+          {t("composer.verifyAccount.action")}
+        </Button>
+      );
+    const details = currentChatErrorDetails();
+    if (details)
+      return (
+        <CopyButton
+          value={details}
+          variant="outline"
+          size="sm"
+          label={t("agent.error.copyDetails")}
+          onCopyError={() => toast.error(t("app.clipboard.copyFailed"))}
+        />
+      );
+    return undefined;
+  };
+  const steers = () => !props.agent || agentSteersTurns(props.agent, props.modelOptions);
+  const sendQueued = () => (steers() ? props.onSteerQueuedMessage : props.onSendQueuedMessageNow);
+  const routineTurn = () => routineRunsTurn(props.queue?.deliveries, props.activeTurnId);
+  const steerRefused = () => steers() && routineTurn();
+  const steerOnTab = () =>
+    props.activeTurnId &&
+    !channel &&
+    sendQueued() &&
+    !steerRefused() &&
+    !editingDeliveryId() &&
+    composerHasContent() &&
+    (sharedVoicePhase() === "idle" || voiceDownloading()) &&
+    agentReady() &&
+    !attachmentBusy() &&
+    !uploadFailed() &&
+    !submitting()
+      ? steerComposer
+      : undefined;
+  const textOnlyCustomModel = createMemo(() => {
+    const agent = props.agent;
+    if (channel || !agent || !props.onUpdateCustomProvider) return undefined;
+    if (!currentDraft().attachments.some((attachment) => attachment.kind === "image")) return undefined;
+    const endpoint = customProviderOfModel(agent.model, props.customProviders ?? []);
+    const harness = endpoint?.harness ?? DEFAULT_CUSTOM_PROVIDER_HARNESS;
+    if (!endpoint || harness !== agent.provider) return undefined;
+    const model = endpoint.models.find((item) => savedCustomModelId(endpoint.id, harness, item.id) === agent.model);
+    if (!model || (model.inputs ?? CUSTOM_PROVIDER_DEFAULT_INPUTS[harness]).includes("image")) return undefined;
+    return { endpoint, model };
+  });
+  const [allowingImages, setAllowingImages] = createSignal(false);
+  const allowImages = async (endpoint: CustomProviderSummary, model: CustomProviderModel) => {
+    const update = props.onUpdateCustomProvider;
+    if (!update || allowingImages()) return;
+    setAllowingImages(true);
+    try {
+      const restart = await update({
+        id: endpoint.id,
+        name: endpoint.name,
+        baseUrl: endpoint.baseUrl,
+        models: snapshot(endpoint.models).map((item) =>
+          item.id === model.id
+            ? {
+                ...item,
+                inputs: CUSTOM_PROVIDER_INPUT_KINDS.filter((kind) => kind === "image" || item.inputs?.includes(kind)),
+              }
+            : item,
+        ),
+      });
+      toast.success(customProviderRestartMessage("Saved", restart, t));
+    } catch (error) {
+      toast.error(errorMessage(error, t("customProvider.saveFailed")));
+    } finally {
+      setAllowingImages(false);
+    }
+  };
+  const textOnlyOpencodeModel = createMemo(() => {
+    if (channel || !props.agent || settingsProvider() !== "opencode") return undefined;
+    if (!currentDraft().attachments.some((attachment) => attachment.kind === "image")) return undefined;
+    if (customProviderOfModel(settingsModel(), props.customProviders ?? [])) return undefined;
+    const model = findModelOption(props.modelOptions, props.agentStatus.providers, "opencode", settingsModel());
+    if (!model?.inputs || model.inputs.includes("image")) return undefined;
+    return { model, target: freeOpencodeImageModel(props.modelOptions) };
+  });
+  const [switchingImageModel, setSwitchingImageModel] = createSignal(false);
+  const switchToImageModel = async (target: ClientAgentModelOption) => {
+    if (switchingImageModel()) return;
+    setSwitchingImageModel(true);
+    try {
+      await selectAndConfirmModel(target.id, "opencode");
+    } finally {
+      setSwitchingImageModel(false);
+    }
+  };
+  const providerWaitNotice = createMemo(() => {
+    const provider = agentProviderName();
+    if (!provider) return null;
+    if (providerOffline())
+      return { title: t("composer.providerWait.offlineTitle"), body: t("composer.providerWait.offline", { provider }) };
+    const silent = silentTurn();
+    if (silent) {
+      const retry = silent.retry && retryTurnCall() ? silent.turnId : undefined;
+      return {
+        title: t("composer.providerWait.noAnswerTitle"),
+        body: t(retry ? "composer.providerWait.noAnswerRetry" : "composer.providerWait.noAnswerWorked", { provider }),
+        silent: { retry },
+      };
+    }
+    const minutes = providerSilentMinutes();
+    if (minutes === null) return null;
+    const duration = format.number(minutes, { style: "unit", unit: "minute", unitDisplay: "long" });
+    return { title: undefined, body: t("composer.providerWait.silent", { provider, duration }) };
+  });
+  const unreadableContent = () =>
+    props.agent?.provider === "opencode" &&
+    currentChatError() === localizeSourceText(sourceText("error.provider.opencodeUnreadableContent"));
+  const chatErrorTone = createMemo<"warning" | "danger">((previous) => {
+    if (!currentChatError()) return previous ?? "danger";
+    return unreadableContent() || currentChatErrorNotice() ? "warning" : "danger";
+  });
+  const [now, setNow] = createSignal(Date.now());
+  const agentAccountId = () => props.agent?.providerAccountId ?? DEFAULT_PROVIDER_ACCOUNT_ID;
+  const agentUsageLimit = (limit: AccountUsageLimit) =>
+    limit.id === props.agent?.provider && (limit.accountId ?? DEFAULT_PROVIDER_ACCOUNT_ID) === agentAccountId();
+  const heldAtUsageLimit = (provider: AgentModelChoice["provider"]) => {
+    const model = props.agent?.model;
+    return model ? props.usageLimited?.({ provider, model, providerAccountId: agentAccountId() }) === true : false;
+  };
+  const usageExhausted = createMemo(() => {
+    const provider = props.agent?.provider;
+    if (!provider || !isKnownAgentProvider(provider)) return null;
+    const spent = spentUsageWindow(props.accountUsage?.limits, provider, agentAccountId(), props.agent?.model, now());
+    if (!spent) return null;
+    const { slot, window, covers, group } = spent;
+    const onCredits = spent.onCredits && !heldAtUsageLimit(provider);
+    return {
+      provider,
+      resetsAt: window.resetsAt,
+      covers,
+      onCredits,
+      group,
+      key: JSON.stringify([slot, window.windowDurationMins, onCredits]),
+    };
+  });
+  const usageNoticeAccount = () => {
+    const status = props.agentStatus.providers?.find((provider) => provider.id === props.agent?.provider);
+    const email = status?.accounts?.find((account) => account.id === agentAccountId())?.email ?? status?.email;
+    return JSON.stringify([props.agent?.provider, agentAccountId(), email]);
+  };
+  const poolHasRoom = () => {
+    const agentId = props.agent?.id;
+    return agentId !== undefined && props.poolHasRoom?.(agentId) === true;
+  };
+  const usageNotice = () => {
+    const limit = usageExhausted();
+    if (!limit?.covers || signInRequired() || poolHasRoom()) return null;
+    const chat = currentChatConversationKey() ?? "";
+    return dismissedUsageLimits[usageNoticeAccount()]?.[chat] === limit.key ? null : limit;
+  };
+  const modelAfterOtherWork = (provider: AgentModelChoice["provider"]) => {
+    const next = props.agent?.pendingRuntime;
+    if (!next || !heldAtUsageLimit(provider)) return undefined;
+    return props.usageLimited?.(next) || props.providerFailed?.(next) ? undefined : modelNameOf(next);
+  };
+  const recoveredAccount = () => {
+    if (usageExhausted()) return null;
+    const reported = props.accountUsage?.limits.some(
+      (limit) => agentUsageLimit(limit) && (limit.primary !== null || limit.secondary !== null),
+    );
+    return reported ? usageNoticeAccount() : null;
+  };
+  createEffect(recoveredAccount, (account) => {
+    if (account === null) return;
+    setDismissedUsageLimits((dismissed) => {
+      delete dismissed[account];
+    });
+  });
+  createEffect(
+    () => usageExhausted()?.resetsAt ?? null,
+    (resetsAt) => {
+      if (resetsAt === null) return;
+      const timer = window.setTimeout(() => setNow(Date.now()), Math.max(0, resetsAt * 1_000 - Date.now()));
+      return () => window.clearTimeout(timer);
+    },
+  );
+  const attachmentAccept = () => {
+    const server = props.server;
+    const local = server?.kind !== "remote";
+    const capabilities = server?.compatibility?.capabilities ?? [];
+    if (local || capabilities.includes(TEAM_ANY_FILE_ATTACHMENTS_CAPABILITY)) return undefined;
+    return supportedAttachmentExtensions({
+      eml: capabilities.includes(TEAM_EML_ATTACHMENTS_CAPABILITY),
+      media: capabilities.includes(TEAM_MEDIA_ATTACHMENTS_CAPABILITY),
+      zip: capabilities.includes(TEAM_ZIP_ATTACHMENTS_CAPABILITY),
+      mp4: capabilities.includes(TEAM_MP4_ATTACHMENTS_CAPABILITY),
+      svg: capabilities.includes(TEAM_SVG_ATTACHMENTS_CAPABILITY),
+    })
+      .map((extension) => `.${extension}`)
+      .join(",");
+  };
+  const sendLabel = () => {
+    if (editingDeliveryId()) return t("composer.send.saveQueued");
+    if (voicePhase() === "recording") return t("composer.send.voice");
+    const step = composerAnswerStep();
+    if (!step) return t("composer.send.message");
+    if (step.total === 1) return t("composer.send.answer");
+    return step.current < step.total ? t("composer.send.nextQuestion") : t("composer.send.answers");
+  };
+  const shortcut = () => deviceSendShortcut(props.platform);
+  const sendKeyShortcuts = () => (voicePhase() === "recording" ? undefined : sendShortcutAriaKey(shortcut()));
+  const sendTitle = () =>
+    voicePhase() === "recording"
+      ? undefined
+      : t(sendShortcutHintKey(shortcut(), editingDeliveryId() ? "save" : "send"));
+  const sendFromButton = () => {
+    submitComposer();
+    if (!usesTouchLayout()) setComposerFocusRequest((current) => current + 1);
+  };
+  const SendControl = () => (
+    <ComposerSendControl
+      stop={Boolean(
+        (props.activeTurnId || props.subagentTurnId) &&
+          !editingDeliveryId() &&
+          !composerHasContent() &&
+          voicePhase() !== "recording",
+      )}
+      onStop={props.onStop}
+      label={sendLabel()}
+      keyShortcuts={sendKeyShortcuts()}
+      title={sendTitle()}
+      disabled={
+        attachmentBusy() ||
+        uploadFailed() ||
+        submitting() ||
+        !(agentReady() || sendsLater()) ||
+        Boolean(providerUpdateRequired()) ||
+        (threadVoiceBusy() && !voiceDownloading()) ||
+        (voicePhase() === "preparing" && !voiceDownloading()) ||
+        voicePhase() === "requesting" ||
+        voicePhase() === "transcribing"
+      }
+      busy={submitting()}
+      onSend={sendFromButton}
+    />
+  );
+  return (
+    <Show
+      when={!channel?.readOnly()}
+      fallback={<p class="channel-preview-notice">{t("channel.conversation.archivedNotice")}</p>}
+    >
+      <ComposerBody />
+    </Show>
+  );
+  function SignInCard(card: { provider: AgentProviderId }) {
+    return (
+      <Show when={card.provider} keyed>
+        {(provider) => (
+          <ComposerSignInNotice
+            provider={provider}
+            onShown={() =>
+              reportNotification({
+                operation: "provider",
+                source: "provider",
+                cause_code: "authentication",
+                severity: "warning",
+                presentation: "banner",
+                provider,
+              })
+            }
+            signingIn={signInRequired()?.connectionState === "connecting"}
+            onSignIn={(provider) => props.onSignInProvider?.(provider)}
+            onSignInWithCode={props.onSignInWithCodeProvider}
+          />
+        )}
+      </Show>
+    );
+  }
+  function ComposerBody() {
+    return (
+      <div class={["composer-wrap", { "conversation-covered": sideThreadOpen() }]} inert={sideThreadOpen()}>
+        {channel ? <channel.AboveComposer /> : null}
+        <Show when={speaking() && speakingAgent()}>
+          {(agent) => (
+            <SpeakingBar
+              agent={agent()}
+              caption={speaking()?.part ?? ""}
+              levels={speaking()?.levels ?? []}
+              waiting={awaitingSpeech()}
+              onStop={stopSpokenReply}
+            />
+          )}
+        </Show>
+        <div class="composer-stack">
+          <ComposerStackCard when={awaitingVisible() && awaitingReplies()}>
+            {(items) => (
+              <AwaitingReplies
+                items={items()}
+                title={channel ? t("chat.awaiting.subtasks") : undefined}
+                onDismiss={dismissAwaitingReplies}
+                canOpenAgent={props.canOpenAgent}
+                onOpenAgent={openWaitingAgent}
+                onOpenChannel={channel ? undefined : props.onOpenChannel}
+                onOpenThread={channel ? undefined : props.onSelectAgent}
+                onShowThread={channel || !props.teammateThreads ? undefined : toggleTeammateThread}
+                shownThreadId={shownTeammateThread()?.taskId}
+                onSteer={
+                  props.activeTurnId && !channel && steers() && !steerRefused() ? props.onSteerQueuedMessage : undefined
+                }
+                onStop={channel ? (channel.readOnly() ? undefined : channel.stopAwaitingReply) : stopAwaitingReply}
+                stopDisplay={channel ? undefined : "icon"}
+              />
+            )}
+          </ComposerStackCard>
+          <ComposerStackCard when={waitsVisible() && props.onCancelWait && waitItems()}>
+            {(items) => (
+              <OpenWaits
+                items={items()}
+                onCancel={(waitId) => props.onCancelWait?.(waitId)}
+                onShowRequest={
+                  props.onOpenSearchMessage
+                    ? (waitId) => {
+                        const wait = props.waits?.find((entry) => entry.id === waitId);
+                        if (wait) void props.onOpenSearchMessage?.(wait.requestMessageId);
+                      }
+                    : undefined
+                }
+              />
+            )}
+          </ComposerStackCard>
+          <div
+            class="agent-queue-slot"
+            data-open={queueOpen() ? "true" : "false"}
+            aria-hidden={queueOpen() ? undefined : "true"}
+            inert={queueOpen() ? undefined : true}
+          >
+            <div class="agent-queue-slot-inner">
+              <Show when={queuePanelVisible() ? queueOwner() : undefined} keyed>
+                {(_owner) => (
+                  <Loading>
+                    <QueuePanel
+                      deliveries={queueRows()}
+                      hold={queueHoldWorker(props.queue?.hold) === props.agent?.id ? null : props.queue?.hold}
+                      usageLimitWait={props.usageLimitWait}
+                      agents={props.agents}
+                      skills={installedSkills()}
+                      editingDeliveryId={editingDeliveryId()}
+                      canSteer={Boolean(props.activeTurnId) && !steerRefused()}
+                      onSteer={sendQueued()}
+                      sendsNow={!steers()}
+                      wait={queueWait()}
+                      onRunAsTask={props.threads?.onRunQueuedMessage}
+                      onCancel={props.onCancelQueuedMessage}
+                      onEdit={editQueuedMessage}
+                      onReorder={reorderPresentedQueue}
+                    />
+                  </Loading>
+                )}
+              </Show>
+            </div>
+          </div>
+          <ComposerStackCard when={providerWaitNotice()}>
+            {(notice) => (
+              <ComposerNotice
+                tone={notice().silent ? "info" : "warning"}
+                title={notice().title}
+                body={notice().body}
+                action={
+                  <Show when={notice().silent}>
+                    {(silent) => (
+                      <>
+                        <Button variant="ghost" size="sm" type="button" onClick={() => props.onStop()}>
+                          {t("composer.providerWait.stop")}
+                        </Button>
+                        <Show when={silent().retry}>
+                          {(turnId) => (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              type="button"
+                              loading={retryingTurn()}
+                              loadingLabel={t("common.retry")}
+                              onClick={() => void retryTurn(turnId())}
+                            >
+                              {t("common.retry")}
+                            </Button>
+                          )}
+                        </Show>
+                      </>
+                    )}
+                  </Show>
+                }
+              />
+            )}
+          </ComposerStackCard>
+          <ComposerStackCard when={textOnlyCustomModel()}>
+            {(shown) => (
+              <ComposerNotice
+                body={t("composer.imageInput.body", { model: shown().model.name })}
+                action={
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    type="button"
+                    loading={allowingImages()}
+                    loadingLabel={t("composer.imageInput.pending")}
+                    aria-label={t("composer.imageInput.label", { model: shown().model.name })}
+                    onClick={() => void allowImages(shown().endpoint, shown().model)}
+                  >
+                    {t("composer.imageInput.action")}
+                  </Button>
+                }
+              />
+            )}
+          </ComposerStackCard>
+          <ComposerStackCard when={textOnlyOpencodeModel()}>
+            {(shown) => (
+              <Show
+                when={shown().target}
+                fallback={
+                  <ComposerNotice
+                    body={t("composer.imageModel.bodyNoTarget", { model: opencodeModelName(shown().model) })}
+                  />
+                }
+              >
+                {(target) => (
+                  <ComposerNotice
+                    body={t("composer.imageModel.body", {
+                      model: opencodeModelName(shown().model),
+                      target: opencodeModelName(target()),
+                    })}
+                    action={
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        type="button"
+                        loading={switchingImageModel()}
+                        loadingLabel={t("composer.imageModel.pending")}
+                        onClick={() => void switchToImageModel(target())}
+                      >
+                        {t("composer.imageModel.action", { target: opencodeModelName(target()) })}
+                      </Button>
+                    }
+                  />
+                )}
+              </Show>
+            )}
+          </ComposerStackCard>
+          <ComposerStackCard when={editingDeliveryId()}>
+            {() => (
+              <ComposerNotice
+                body={t("composer.queueEdit.body")}
+                action={
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    type="button"
+                    disabled={submitting() || attachmentBusy()}
+                    onClick={() => void cancelQueuedMessageEdit()}
+                  >
+                    {t("composer.queueEdit.cancel")}
+                  </Button>
+                }
+              />
+            )}
+          </ComposerStackCard>
+          <ComposerStackCard when={feedbackFix()}>
+            {(request) => (
+              <ComposerNotice
+                body={t("composer.feedbackFix.body", { number: String(request().fix.number) })}
+                action={
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    type="button"
+                    onClick={() => controller.cancelFeedbackFix(request().target)}
+                  >
+                    {t("composer.feedbackFix.cancel")}
+                  </Button>
+                }
+              />
+            )}
+          </ComposerStackCard>
+          <ComposerStackCard when={shownVoiceStopNotice()}>
+            {(notice) => (
+              <ComposerNotice
+                body={notice()}
+                onDismiss={() => {
+                  dismissVoiceStopNotice();
+                  setComposerFocusRequest((current) => current + 1);
+                }}
+              />
+            )}
+          </ComposerStackCard>
+          <ComposerStackCard when={voiceLanguageNotice()}>
+            {(kind) => (
+              <ComposerNotice
+                tone="info"
+                body={languageNoticeText(kind())}
+                action={
+                  <VoiceLanguageChoice
+                    disabled={false}
+                    onChoose={(language) => void chooseOtherVoiceLanguage(language)}
+                  />
+                }
+                onDismiss={() => {
+                  dismissVoiceLanguageNotice();
+                  setComposerFocusRequest((current) => current + 1);
+                }}
+              />
+            )}
+          </ComposerStackCard>
+          <ComposerStackCard when={gptLiveVoiceNotice()}>
+            {(offer) => (
+              <ComposerNotice
+                tone="info"
+                body={t(offer().serverSignIn ? "composer.voice.gptLiveNotice.server" : "composer.voice.gptLiveNotice")}
+                action={
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={offer().startsCall && gptLiveCallBlocked()}
+                    onClick={() => void turnOnGptLiveVoice()}
+                  >
+                    {t("composer.voice.gptLiveNotice.action")}
+                  </Button>
+                }
+                onDismiss={() => {
+                  dismissGptLiveVoiceNotice();
+                  setComposerFocusRequest((current) => current + 1);
+                }}
+              />
+            )}
+          </ComposerStackCard>
+          <ComposerStackCard when={replyTarget()}>
+            {(message) => (
+              <ComposerReplyPreview
+                message={localizeTeammateAnswer(message(), teammateTurnIds(props.messages), t)}
+                agents={props.agents}
+                skills={installedSkills()}
+                disabled={voicePhase() === "transcribing"}
+                onCancel={() => updateCurrentDraft({ replyToMessageId: null })}
+              />
+            )}
+          </ComposerStackCard>
+          <ComposerStackCard when={providerUpdateRequired()}>
+            {(status) => (
+              <ComposerUpdateNotice
+                provider={status().id}
+                onUpdate={
+                  props.providerRuntimeStatuses?.[status().id]?.availableVersion ? props.onDownloadProvider : undefined
+                }
+                updating={
+                  props.providerRuntimeStatuses?.[status().id]?.phase === "downloading" ||
+                  props.providerRuntimeStatuses?.[status().id]?.phase === "finishing"
+                }
+              />
+            )}
+          </ComposerStackCard>
+          <ComposerStackCard when={signInRequired()?.id}>
+            {(shown) => <SignInCard provider={shown()} />}
+          </ComposerStackCard>
+          <ComposerStackCard when={usageNotice()}>
+            {(spent) => (
+              <ComposerUsageLimitNotice
+                provider={spent().provider}
+                resetsAt={spent().resetsAt}
+                onCredits={spent().onCredits}
+                group={spent().group}
+                nextModel={modelAfterOtherWork(spent().provider)}
+                onDismiss={() => {
+                  const account = usageNoticeAccount();
+                  const chat = currentChatConversationKey() ?? "";
+                  const window = spent().key;
+                  setDismissedUsageLimits((state) => {
+                    state[account] = { ...state[account], [chat]: window };
+                  });
+                  setComposerFocusRequest((current) => current + 1);
+                }}
+                onShown={() =>
+                  reportNotification({
+                    operation: "turn",
+                    source: "provider",
+                    cause_code: "usage_limit",
+                    severity: spent().onCredits ? "warning" : "error",
+                    presentation: "banner",
+                    provider: spent().provider,
+                  })
+                }
+              />
+            )}
+          </ComposerStackCard>
+          <ComposerStackCard when={compaction()}>
+            {(shown) => (
+              <Show when={shown().id} keyed>
+                {(id) => {
+                  const chat = untrack(currentChatConversationKey) ?? "";
+                  return (
+                    <ComposerCompactionNotice
+                      startedAt={shown().startedAt}
+                      expectedMs={shown().expectedMs}
+                      status={shown().status}
+                      reason={shown().reason}
+                      onDone={() => setDismissedCompactions((current) => ({ ...current, [chat]: id }))}
+                    />
+                  );
+                }}
+              </Show>
+            )}
+          </ComposerStackCard>
+          <ComposerStackCard
+            when={
+              currentChatError() &&
+              currentChatError() !== providerUpdateRequired()?.message &&
+              !errorInChat(currentChatError() ?? "")
+                ? currentChatError()
+                : null
+            }
+          >
+            {(message) => (
+              <ComposerErrorBanner
+                message={message()}
+                detail={otherLanguageOfferText()}
+                title={chatErrorTitle()}
+                tone={chatErrorTone()}
+                reference={currentChatErrorReference()}
+                onShown={(error) => reportErrorBanner(error, "turn")}
+                conversationKey={currentChatConversationKey()}
+                onDismiss={() => {
+                  dismissCurrentChatErrors();
+                  setComposerFocusRequest((current) => current + 1);
+                }}
+                action={errorBannerAction()}
+              />
+            )}
+          </ComposerStackCard>
+          <ComposerStackCard when={currentChatError() ? null : retriedText()}>
+            {(text) => <ComposerNotice tone="info" body={text()} onDismiss={dismissRetriedTurn} />}
+          </ComposerStackCard>
+        </div>
+        <div
+          ref={composerResize.ref}
+          class="composer"
+          data-compact={composerResize.expanded() ? undefined : ""}
+          data-has-attachments={composerAttachmentRow() ? "" : undefined}
+          onPointerDown={(event) => {
+            if (!(event.target instanceof Element)) return;
+            if (event.target.closest("button, .composer-editor-surface, .ui-action-menu, .image-lightbox")) return;
+            event.preventDefault();
+            setComposerFocusRequest((current) => current + 1);
+          }}
+        >
+          <ComposerAttachmentRow
+            attachments={rowDraftAttachments()}
+            pending={currentPastePreviews()}
+            uploads={uploadFiles()}
+            onRemoveUpload={removeUpload}
+            onRetryUpload={(requestId) => {
+              retryUpload(requestId);
+              if (isMissingAttachmentUpload(requestId)) openAttachmentPicker();
+            }}
+            removeDisabled={voicePhase() === "transcribing" || savePending()}
+            onRemove={(attachment) => removeAttachment(attachment.id)}
+            macWindowControls={props.platform === "darwin"}
+          />
+          <div class="composer-input-label">
+            <ComposerEditor
+              agentId={props.agent?.id}
+              draftKey={currentChatConversationKey()}
+              draftSelections={controller.resources.draftSelections}
+              agents={props.mentionAgents ?? props.agents}
+              everyoneMention={Boolean(channel) && (props.mentionAgents ?? props.agents).length > 1}
+              skills={installedSkills()}
+              skillsLoadFailed={installedSkillsLoadFailed()}
+              mcpServers={mcpServers()}
+              apps={connectableApps()}
+              onConnectApp={props.onOpenMarketplaceApp ? connectApp : undefined}
+              attachments={currentDraft().attachments}
+              value={currentDraft().text}
+              draftSaved
+              disabled={submitting() || voicePhase() === "transcribing" || editorLocked() || savePending()}
+              placeholder={
+                voiceStatusText() ??
+                (!agentReady()
+                  ? props.agentsConnecting
+                    ? t("common.connecting")
+                    : props.runtime || props.server?.kind === "remote"
+                      ? props.server?.state === "online"
+                        ? t("composer.placeholder.hostSetup")
+                        : props.server?.hostedSleep === "sleeping"
+                          ? t("composer.placeholder.hostSleeping")
+                          : props.server?.hostedSleep === "waking"
+                            ? t("composer.placeholder.hostWaking")
+                            : sendsLater()
+                              ? t("composer.placeholder.sendLater", { server: props.server?.name ?? "" })
+                              : t("composer.placeholder.connectHost")
+                      : t("composer.placeholder.cliSetup")
+                  : replyTarget()
+                    ? t("composer.placeholder.reply")
+                    : composerAnswersPrompt()
+                      ? t("composer.placeholder.answer")
+                      : messageLabel())
+              }
+              suggestion={promptSuggestion()}
+              onDismissSuggestion={dismissPromptSuggestion}
+              ariaLabel={channel ? t("channel.composer.label") : messageLabel()}
+              focusRequest={composerFocusRequest()}
+              skillPickerRequest={skillPickerRequest()}
+              quoteRequest={quoteRequest()}
+              onOpenQuote={openQuote}
+              browserTabs={taggableBrowserTabs()}
+              threads={taggableThreads()}
+              onSearchThreads={props.onSearchThreads}
+              onOpenTag={openTaggedReference}
+              onValueChange={(text) => {
+                updateCurrentDraft({ text });
+                updateTeamTyping(text);
+              }}
+              onSubmit={submitComposer}
+              onSteer={steerOnTab()}
+              sendShortcut={shortcut()}
+              dictation={{ text: voiceLiveText(), final: voicePhase() === "transcribing" }}
+              onPasteFiles={(files, selection, text) => pasteFiles(files, selection, undefined, text)}
+              onCopyAttachments={(clipboard, text, attachments, remaining) => {
+                const copied = copyComposerSelection(clipboard, text, attachments, props.runtime?.previewAttachment);
+                if (remaining !== undefined) releaseCutAttachments(attachments, remaining, copied);
+              }}
+              onPasteAttachments={(clipboard, selection) => pasteComposerCopy(clipboard, selection, pasteFiles)}
+              onOpenAttachment={(attachment) =>
+                canPreviewAttachment(attachment)
+                  ? void previewAttachment(attachment)
+                  : attachmentAction(attachment, "open")
+              }
+            />
+          </div>
+          <div class="composer-toolbar">
+            <Input
+              ref={setAttachmentPickerElement}
+              type="file"
+              accept={attachmentAccept()}
+              multiple
+              hidden
+              tabindex={-1}
+              data-openbot-attachment-picker={props.runtime ? undefined : "true"}
+              onChange={(event) => {
+                if (props.runtime?.importFiles)
+                  void props.runtime.importFiles(Array.from(event.currentTarget.files ?? []));
+              }}
+            />
+            <ComposerAddMenu
+              open={showComposerActions()}
+              onOpenChange={setShowComposerActions}
+              disabled={
+                attachmentBusy() || submitting() || voicePhase() === "transcribing" || !agentReady() || savePending()
+              }
+              onAttach={openAttachmentPicker}
+              onScreenMode={screenMode()}
+              onAskScreen={askScreen()}
+              onPickSkill={pickSkill()}
+              onTeach={teachTask()}
+              onSideQuestion={askSideQuestion()}
+              newChat={newChatMenuItem()}
+            />
+            <div class="composer-primary-actions">
+              <Show when={contextUsageView(context())}>
+                {(usage) => (
+                  <ContextUsageMeter
+                    newChat={newChat()}
+                    compact={props.onCompactAgentContext}
+                    busy={compactBusy()}
+                    usage={usage()}
+                  />
+                )}
+              </Show>
+              <Show when={attachmentBusy() && props.runtime?.cancelImportFiles} keyed>
+                {(cancelImportFiles) => (
+                  <Button
+                    variant="ghost"
+                    type="button"
+                    class="composer-upload-cancel"
+                    onClick={() => void cancelImportFiles()}
+                  >
+                    {t("composer.upload.cancel")}
+                  </Button>
+                )}
+              </Show>
+              <Show when={callVoice()}>
+                {(voice) => (
+                  <ComposerVoiceCallButton
+                    voice={voice()}
+                    class={voice() === "end" ? "voice-button voice-button-active" : "dictation-button"}
+                    disabled={callBlocked()}
+                    onVoice={toggleVoiceConversation}
+                  />
+                )}
+              </Show>
+              <Show when={voiceAvailable()} fallback={<SendControl />}>
+                <ComposerVoiceControls
+                  phase={voicePhase()}
+                  levels={voiceLevels()}
+                  elapsedSeconds={voiceElapsedSeconds()}
+                  modelProgress={voiceModelProgress()}
+                  blocked={!(props.agent || channel) || !agentReady() || threadVoiceBusy() || voiceConversationOpen()}
+                  onStart={() => void startVoiceRecording()}
+                  onCancel={cancelVoiceRecording}
+                  onFinish={stopVoiceRecording}
+                  onSend={sendFromButton}
+                  send={<SendControl />}
+                />
+              </Show>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+}
+
+function isOpenDelivery({ status }: QueueDelivery): boolean {
+  return status === "queued" || status === "starting" || status === "running";
+}
+
+function openWaitItems(waits: readonly AgentWait[], queue: QueueSnapshot | undefined): OpenWaitItem[] {
+  const pending = new Set(queue?.deliveries.filter(isOpenDelivery).map((delivery) => delivery.id));
+  return waits.map((wait) => ({
+    id: wait.id,
+    note: wait.note,
+    request: wait.requestText,
+    openedAt: wait.createdAt,
+    state: wait.wakeDeliveryId && pending.has(wait.wakeDeliveryId) ? "resuming" : wait.wokenAt ? "woken" : "waiting",
+  }));
+}
+
+const QueuePanel = lazy(() =>
+  import("@openbot/ui/features/conversation/QueuePanel").then((module) => ({ default: module.QueuePanel })),
+);
+
+function opencodeModelName(option: ClientAgentModelOption): string {
+  return splitServiceName("opencode", option.name).name;
+}
+
+function freeOpencodeImageModel(options: readonly ClientAgentModelOption[]): ClientAgentModelOption | undefined {
+  const candidates = options.filter(
+    (option) =>
+      option.provider === "opencode" &&
+      option.listing !== "kept" &&
+      option.inputs?.includes("image") &&
+      isFreeOpencodeModel(option.id, option.name),
+  );
+  const rank = (option: ClientAgentModelOption) => {
+    const place = OPENCODE_RECOMMENDED_FREE_MODELS.indexOf(option.id.toLowerCase());
+    return place === -1 ? OPENCODE_RECOMMENDED_FREE_MODELS.length : place;
+  };
+  return candidates.reduce<ClientAgentModelOption | undefined>(
+    (best, option) => (best === undefined || rank(option) < rank(best) ? option : best),
+    undefined,
+  );
+}

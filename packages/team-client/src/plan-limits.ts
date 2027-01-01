@@ -1,0 +1,473 @@
+import {
+  type AccountUsage,
+  type AccountUsageGroup,
+  type AccountUsageLimit,
+  type AccountUsageMoney,
+  type AccountUsageReadFailedCause,
+  type AccountUsageWindow,
+  type AgentProviderId,
+  accountUsageCoversModel,
+  accountUsageHasReading,
+  agentProviderDescriptor,
+  agentProviderName,
+  DEFAULT_PROVIDER_ACCOUNT_ID,
+  decodeUsageCredits,
+  type HostProviderAccounts,
+  isAccountUsage,
+  isAgentProvider,
+  keepUsageCredits,
+  type ProviderAccountStatus,
+  type UsageCredits,
+  usageQuotaForModel,
+  withUsageCredits,
+} from "@openbot/contracts/ipc";
+import { decodeRecord } from "@openbot/contracts/ipc-decoding";
+import { TEAM_API_ROUTES } from "@openbot/contracts/team-api-routes";
+import { MEMBER_ACCOUNT_USAGE_ROUTES } from "@openbot/contracts/team-protocol/member-account-usage-v1";
+import { USAGE_CREDITS_ROUTES } from "@openbot/contracts/team-protocol/usage-credits-v1";
+import { sourceTextValues } from "@openbot/i18n/source";
+import { Effect, Schema } from "effect";
+import { listProviderAccounts, providerAccountUsage } from "./team-admin-requests";
+import type { TeamApiRequest } from "./team-api-requests";
+
+export type PlanLimitTone = "neutral" | "warning" | "critical";
+
+export type PlanLimitPool = "total" | "cursorModels" | "otherModels";
+
+export interface PlanLimitWindow {
+  durationMins: number | null;
+  remainingPercent: number;
+  tone: PlanLimitTone;
+  resetsAt: number | null;
+  pool: PlanLimitPool | null;
+}
+
+export interface PlanLimitGroup {
+  name: string;
+  windowCount: number;
+}
+
+export interface PlanLimitListedWindow extends PlanLimitWindow {
+  group: PlanLimitGroup | null;
+}
+
+export type PlanLimitUnavailable = "readFailed" | "noReading";
+
+export const USAGE_READ_FAILED_CAUSE_TEXT = {
+  connection: "status.provider.usageNoConnection",
+  rateLimited: "status.provider.usageRateLimited",
+  refused: "status.provider.usageRefused",
+} as const satisfies Record<AccountUsageReadFailedCause, string>;
+
+export interface PlanLimitRow {
+  provider: AgentProviderId;
+  accountId: string | null;
+  windows: readonly PlanLimitWindow[];
+  listedWindows: readonly PlanLimitListedWindow[];
+  money: readonly AccountUsageMoney[];
+  remainingPercent: number;
+  tone: PlanLimitTone;
+  unavailable: PlanLimitUnavailable | null;
+  readFailedCause: AccountUsageReadFailedCause | null;
+}
+
+export interface PlanLimits {
+  usage: AccountUsage;
+  accounts: HostProviderAccounts["providers"] | null;
+}
+
+export class PlanLimitsRequestError extends Schema.TaggedError<PlanLimitsRequestError>()("PlanLimitsRequestError", {
+  cause: Schema.Defect(),
+}) {}
+
+export type PlanLimitWindowKind =
+  | { kind: "limit" | "weekly" | "monthly" | "daily" | "fiveHour" }
+  | { kind: "hours"; hours: number }
+  | { kind: "minutes"; minutes: number };
+
+export function planLimitWindowKind(durationMins: number | null): PlanLimitWindowKind {
+  if (durationMins === null) return { kind: "limit" };
+  if (nearDuration(durationMins, 10_080)) return { kind: "weekly" };
+  if (nearDuration(durationMins, 43_200) || nearDuration(durationMins, 40_320)) return { kind: "monthly" };
+  if (nearDuration(durationMins, 1_440)) return { kind: "daily" };
+  if (nearDuration(durationMins, 300)) return { kind: "fiveHour" };
+  if (durationMins >= 60 && durationMins % 60 === 0) return { kind: "hours", hours: durationMins / 60 };
+  return { kind: "minutes", minutes: Math.round(durationMins) };
+}
+
+function nearDuration(durationMins: number, targetMins: number): boolean {
+  return Math.abs(durationMins - targetMins) <= targetMins * 0.05;
+}
+
+export function usageRemainingPercent(usedPercent: number): number {
+  return Math.max(0, Math.round(100 - usedPercent));
+}
+
+export function usageTone(remainingPercent: number | null): PlanLimitTone {
+  if (remainingPercent === null || remainingPercent >= 30) return "neutral";
+  return remainingPercent < 10 ? "critical" : "warning";
+}
+
+export function usagePaceRemainingPercent(
+  durationMins: number | null,
+  resetsAt: number | null,
+  nowMs: number,
+): number | null {
+  if (durationMins === null || durationMins <= 0 || resetsAt === null) return null;
+  const leftMins = (resetsAt * 1_000 - nowMs) / 60_000;
+  if (!(leftMins > 0) || leftMins > durationMins * 1.05) return null;
+  return Math.min(100, (leftMins / durationMins) * 100);
+}
+
+export function reportedUsageWindows(
+  limit: Pick<AccountUsageLimit, "primary" | "secondary" | "tertiary">,
+): AccountUsageWindow[] {
+  return [limit.primary, limit.secondary, limit.tertiary]
+    .filter((window): window is AccountUsageWindow => window != null)
+    .sort(
+      (left, right) =>
+        (left.windowDurationMins ?? Number.POSITIVE_INFINITY) - (right.windowDurationMins ?? Number.POSITIVE_INFINITY),
+    );
+}
+
+function planLimitWindow(window: AccountUsageWindow, pool: PlanLimitPool | null = null): PlanLimitWindow {
+  const remainingPercent = usageRemainingPercent(window.usedPercent);
+  return {
+    durationMins: window.windowDurationMins,
+    remainingPercent,
+    tone: usageTone(remainingPercent),
+    resetsAt: window.resetsAt,
+    pool,
+  };
+}
+
+function limitWindows(limit: AccountUsageLimit): PlanLimitWindow[] {
+  if (limit.id !== "cursor" || !(limit.tertiary || (limit.primary && limit.secondary)))
+    return reportedUsageWindows(limit).map((window) => planLimitWindow(window));
+  const pools: [AccountUsageWindow | null | undefined, PlanLimitPool][] = [
+    [limit.tertiary, "total"],
+    [limit.primary, "cursorModels"],
+    [limit.secondary, "otherModels"],
+  ];
+  return pools.flatMap(([window, pool]) => (window ? [planLimitWindow(window, pool)] : []));
+}
+
+function unavailableReading(limit: AccountUsageLimit): PlanLimitUnavailable | null {
+  if (limit.readFailed === true) return "readFailed";
+  return limit.accountId === undefined ? null : "noReading";
+}
+
+export function planLimitRows(usage: AccountUsage | null | undefined): PlanLimitRow[] {
+  const rows: PlanLimitRow[] = [];
+  for (const limit of usage?.limits ?? []) {
+    if (!isAgentProvider(limit.id)) continue;
+    const windows = limitWindows(limit);
+    const groupWindows = (limit.groups ?? []).flatMap((group) => {
+      const reported = reportedUsageWindows(group);
+      return reported.map(
+        (window): PlanLimitListedWindow => ({
+          ...planLimitWindow(window),
+          group: { name: group.name, windowCount: reported.length },
+        }),
+      );
+    });
+    const money = limit.money ?? [];
+    const noReading = windows.length === 0 && groupWindows.length === 0 && money.length === 0;
+    const unavailable = noReading ? unavailableReading(limit) : null;
+    if (noReading && unavailable === null) continue;
+    const remainingPercent = Math.min(100, ...windows.map((window) => window.remainingPercent));
+    rows.push({
+      provider: limit.id,
+      accountId: limit.accountId ?? null,
+      windows,
+      listedWindows: groupWindows.length > 0 ? groupWindows : windows.map((window) => ({ ...window, group: null })),
+      money,
+      remainingPercent,
+      tone: usageTone(remainingPercent),
+      unavailable,
+      readFailedCause: (unavailable && limit.readFailedCause) ?? null,
+    });
+  }
+  return rows.sort(
+    (left, right) =>
+      agentProviderDescriptor(left.provider).pickerOrder - agentProviderDescriptor(right.provider).pickerOrder ||
+      Number(left.accountId !== null) - Number(right.accountId !== null),
+  );
+}
+
+export function withSignInUsage(current: AccountUsage | null | undefined, signIns: AccountUsage): AccountUsage {
+  return {
+    limits: [
+      ...signIns.limits.filter((limit) => limit.accountId === undefined),
+      ...(current?.limits ?? []).filter((limit) => limit.accountId !== undefined),
+    ],
+  };
+}
+
+export function sharedLoginAccountId(
+  accounts: readonly Pick<ProviderAccountStatus, "id" | "label" | "email" | "state" | "message">[] | null | undefined,
+): string | null {
+  const own = accounts?.find((account) => account.id === DEFAULT_PROVIDER_ACCOUNT_ID);
+  const name = own?.message ? sourceTextValues(own.message, "status.provider.codexAccountShared")?.account : undefined;
+  if (!own?.email || name === undefined) return null;
+  const email = own.email.toLowerCase();
+  const shared = accounts?.find(
+    (account, index) =>
+      account !== own &&
+      account.state === "connected" &&
+      account.email?.toLowerCase() === email &&
+      (account.label === name || `#${index + 1}` === name),
+  );
+  return shared?.id ?? null;
+}
+
+const SAME_RESET_SECONDS = 5 * 60;
+
+type SharedLoginWindow = Pick<PlanLimitWindow, "durationMins" | "remainingPercent" | "resetsAt">;
+
+interface SharedLoginRow {
+  provider: AgentProviderId;
+  accountId: string | null;
+  windows: readonly SharedLoginWindow[];
+  money: readonly unknown[];
+}
+
+export type JoinedLoginRow<Row extends SharedLoginRow> = Row & { joinedAccountId?: string };
+
+export type UsageReadingAge = { kind: "live"; nowMs: number } | { kind: "saved" };
+
+export function joinSharedLoginRows<Row extends SharedLoginRow>(
+  rows: readonly Row[],
+  age: UsageReadingAge,
+  sharedAccountOf: (provider: AgentProviderId) => string | null,
+  joined: (reading: Row, own: Row, added: Row) => Row = (reading) => reading,
+): JoinedLoginRow<Row>[] {
+  return rows.flatMap((row): JoinedLoginRow<Row>[] => {
+    const sharedId = sharedAccountOf(row.provider);
+    if (sharedId === null || (row.accountId !== null && row.accountId !== sharedId)) return [row];
+    const own = rows.find((other) => other.provider === row.provider && other.accountId === null);
+    const added = rows.find((other) => other.provider === row.provider && other.accountId === sharedId);
+    if (!own || !added) return [row];
+    const oneAllowance =
+      age.kind === "live"
+        ? liveResetsAgree(own.windows, added.windows, age.nowMs)
+        : savedResetsMatch(own.windows, added.windows);
+    if (!oneAllowance) return [row];
+    if (row !== own) return [];
+    const nowMs = age.kind === "live" ? age.nowMs : 0;
+    const reading = readsLater(added, own, nowMs) ? added : own;
+    return [{ ...joined(reading, own, added), accountId: null, joinedAccountId: sharedId }];
+  });
+}
+
+function sameReset(first: number, second: number): boolean {
+  return Math.abs(first - second) <= SAME_RESET_SECONDS;
+}
+
+function savedResetsMatch(own: readonly SharedLoginWindow[], added: readonly SharedLoginWindow[]): boolean {
+  return (
+    own.length > 0 &&
+    own.length === added.length &&
+    own.every((window) =>
+      added.some(
+        (other) =>
+          other.durationMins === window.durationMins &&
+          other.resetsAt !== null &&
+          window.resetsAt !== null &&
+          sameReset(other.resetsAt, window.resetsAt),
+      ),
+    )
+  );
+}
+
+function liveResetsAgree(
+  own: readonly SharedLoginWindow[],
+  added: readonly SharedLoginWindow[],
+  nowMs: number,
+): boolean {
+  return own.every((window) => {
+    const reset = startedReset(window, nowMs);
+    const others = added.flatMap((other) => {
+      const otherReset = other.durationMins === window.durationMins ? startedReset(other, nowMs) : null;
+      return otherReset === null ? [] : [otherReset];
+    });
+    return reset === null || others.length === 0 || others.some((other) => sameReset(other, reset));
+  });
+}
+
+function isPastReset(window: SharedLoginWindow, nowMs: number): boolean {
+  return window.resetsAt !== null && window.resetsAt * 1_000 <= nowMs;
+}
+
+function startedReset(window: SharedLoginWindow, nowMs: number): number | null {
+  if (window.durationMins === null || window.remainingPercent === 100 || isPastReset(window, nowMs)) return null;
+  return window.resetsAt;
+}
+
+function readsLater(row: SharedLoginRow, other: SharedLoginRow, nowMs: number): boolean {
+  const rank = ({ windows, money }: SharedLoginRow) => {
+    const current = windows.filter((window) => !isPastReset(window, nowMs));
+    return [
+      current.length,
+      -Math.min(101, ...current.map((window) => window.remainingPercent)),
+      windows.length + money.length,
+    ];
+  };
+  const otherRank = rank(other);
+  const difference = rank(row)
+    .map((value, index) => value - (otherRank[index] ?? 0))
+    .find((value) => value !== 0);
+  return difference !== undefined && difference > 0;
+}
+
+export function usageLimitAccounts(usage: AccountUsage | null | undefined): HostProviderAccounts["providers"] {
+  const ids = new Map<AgentProviderId, string[]>();
+  for (const limit of usage?.limits ?? []) {
+    if (!isAgentProvider(limit.id)) continue;
+    const listed = ids.get(limit.id) ?? [DEFAULT_PROVIDER_ACCOUNT_ID];
+    const accountId = limit.accountId ?? DEFAULT_PROVIDER_ACCOUNT_ID;
+    ids.set(limit.id, listed.includes(accountId) ? listed : [...listed, accountId]);
+  }
+  return [...ids]
+    .filter(([, accounts]) => accounts.length > 1)
+    .map(([provider, accounts]) => ({
+      provider,
+      accounts: accounts.map((id) => ({ id, label: null, email: null, state: "connected", message: null })),
+    }));
+}
+
+function usageLimitKey(limit: AccountUsageLimit): string {
+  return JSON.stringify([limit.id, limit.accountId ?? null]);
+}
+
+export function withUsageEvent(current: AccountUsage | null | undefined, event: AccountUsage): AccountUsage {
+  if (event.limits.length === 0) return withSignInUsage(current, event);
+  const limits = new Map((current?.limits ?? []).map((limit) => [usageLimitKey(limit), limit]));
+  for (const limit of event.limits) {
+    const kept = limits.get(usageLimitKey(limit));
+    limits.set(
+      usageLimitKey(limit),
+      keepUsageCredits(
+        kept,
+        accountUsageHasReading(limit) || limit.readFailedReason || !kept || kept.readFailed
+          ? limit
+          : {
+              ...withoutReadFailed(limit),
+              primary: kept.primary,
+              secondary: kept.secondary,
+              ...(kept.tertiary ? { tertiary: kept.tertiary } : {}),
+              ...(kept.groups ? { groups: kept.groups } : {}),
+              ...(kept.modelWindows ? { modelWindows: kept.modelWindows } : {}),
+              ...(kept.money ? { money: kept.money } : {}),
+            },
+      ),
+    );
+  }
+  return { limits: [...limits.values()] };
+}
+
+function withoutReadFailed({
+  readFailed: _readFailed,
+  readFailedCause: _readFailedCause,
+  ...limit
+}: AccountUsageLimit): AccountUsageLimit {
+  return limit;
+}
+
+function decodeAccountUsage(value: unknown): AccountUsage {
+  if (!isAccountUsage(value)) throw new Error("The server returned invalid usage limits.");
+  return value;
+}
+
+export function readUsageCredits(request: TeamApiRequest): Effect.Effect<UsageCredits[]> {
+  return Effect.tryPromise(() =>
+    request(
+      "POST",
+      USAGE_CREDITS_ROUTES.list,
+      (value) => decodeUsageCredits(decodeRecord(value, "usage credits").accounts),
+      {},
+    ),
+  ).pipe(Effect.orElseSucceed(() => []));
+}
+
+export const readPlanLimits = Effect.fn("TeamClient.readPlanLimits")(function* (
+  request: TeamApiRequest,
+  accounts: boolean,
+  credits = false,
+  memberAccounts = false,
+): Effect.fn.Return<PlanLimits, PlanLimitsRequestError> {
+  const signIns = Effect.tryPromise({
+    try: () => request("GET", TEAM_API_ROUTES.agents.usage, decodeAccountUsage),
+    catch: (cause) => new PlanLimitsRequestError({ cause }),
+  });
+  const creditRows = credits ? readUsageCredits(request) : Effect.succeed([]);
+  if (!accounts) {
+    const memberRows = memberAccounts
+      ? Effect.tryPromise(() => request("POST", MEMBER_ACCOUNT_USAGE_ROUTES.list, decodeAccountUsage, {})).pipe(
+          Effect.orElseSucceed(() => null),
+        )
+      : Effect.succeed(null);
+    const [signInUsage, rows, members] = yield* Effect.all([signIns, creditRows, memberRows], {
+      concurrency: "unbounded",
+    });
+    const usage = withSignInUsage(members, signInUsage);
+    return { usage: withUsageCredits(usage, rows), accounts: members ? usageLimitAccounts(usage) : null };
+  }
+  const [signInUsage, extra, rows] = yield* Effect.all(
+    [
+      signIns,
+      Effect.all([providerAccountUsage(request), listProviderAccounts(request)], {
+        concurrency: "unbounded",
+      }).pipe(Effect.orElseSucceed(() => null)),
+      creditRows,
+    ],
+    { concurrency: "unbounded" },
+  );
+  return {
+    usage: withUsageCredits(withSignInUsage(extra?.[0], signInUsage), rows),
+    accounts: extra?.[1].providers ?? null,
+  };
+});
+
+export interface SpentUsageWindow {
+  slot: "primary" | "secondary";
+  window: AccountUsageWindow;
+  covers: boolean;
+  onCredits: boolean;
+  group: string | null;
+}
+
+function isProviderMainGroup(provider: AgentProviderId, group: AccountUsageGroup): boolean {
+  return group.models.includes(agentProviderName(provider).toLowerCase());
+}
+
+export function spentUsageWindow(
+  limits: readonly AccountUsageLimit[] | undefined,
+  provider: AgentProviderId,
+  accountId: string,
+  model: string | null | undefined,
+  nowMs: number,
+): SpentUsageWindow | null {
+  for (const limit of limits ?? []) {
+    if (limit.id !== provider || (limit.accountId ?? DEFAULT_PROVIDER_ACCOUNT_ID) !== accountId) continue;
+    const quota = usageQuotaForModel(limit, model);
+    if (!quota) continue;
+    let spent: SpentUsageWindow | null = null;
+    for (const slot of ["primary", "secondary"] as const) {
+      const window = quota[slot];
+      if (!window || window.usedPercent < 100) continue;
+      if (window.resetsAt !== null && window.resetsAt * 1_000 <= nowMs) continue;
+      if (spent && (window.resetsAt ?? Number.POSITIVE_INFINITY) <= (spent.window.resetsAt ?? Number.POSITIVE_INFINITY))
+        continue;
+      spent = {
+        slot,
+        window,
+        covers: quota !== limit || accountUsageCoversModel(provider, model),
+        onCredits: limit.creditsAvailable === true,
+        group: "name" in quota && !isProviderMainGroup(provider, quota) ? quota.name : null,
+      };
+    }
+    if (spent) return spent;
+  }
+  return null;
+}

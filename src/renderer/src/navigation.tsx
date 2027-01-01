@@ -1,0 +1,369 @@
+import { createVisibleMessageSearch } from "@openbot/team-client/conversation-visibility";
+import type { GlobalSearchPage } from "@openbot/ui/components/GlobalSearch";
+import type { AgentMessage } from "@openbot/ui/data";
+import { DRAFT_THREAD_ID, MAIN_THREAD_ID } from "@openbot/ui/features/conversation/threads/thread-types";
+import { currentText } from "@openbot/ui/text";
+import { createEffect, createSignal, onSettled, untrack } from "solid-js";
+import { actionToast } from "./action-toast";
+import { desktopAnalytics } from "./analytics";
+import { toAgentMessage } from "./app-message-projection";
+import { appPort } from "./app-port";
+import { type ChatHistoryEntry, createChatHistory } from "./chat-history";
+import { useAgentTasks } from "./features/agent-tasks/agent-tasks-context";
+import { useAgentThreads } from "./features/agent-threads/agent-threads-context";
+import { useAgents } from "./features/agents/agents-context";
+import { useChannels, useChannelThreadTabs } from "./features/channels/channels-context";
+import { cancelChatLinkRequest } from "./features/chat-links/chat-link-requests";
+import { useConversation } from "./features/conversation/conversation-context";
+import type { MessageFocusOptions, MessageFocusRequest } from "./features/conversation/conversation-types";
+import { useDirectMessages } from "./features/conversation/direct-messages-context";
+import { useServers } from "./features/servers/servers-context";
+import { usePresence } from "./features/team/team-context";
+import { useUsage } from "./features/usage/usage-context";
+import { useWindowPage } from "./features/window/window-page-context";
+import { createGlobalSearchVisibility } from "./global-search-visibility";
+import { createShortcut, insideOverlay } from "./keyboard-shortcut-preference";
+import { usePlatform } from "./platform";
+import { createScopeGuard } from "./scope-lifetime";
+import { createSimpleContext } from "./simple-context";
+
+const MESSAGE_OPEN_FAILED_TOAST_ID = "message-open-failed";
+
+const Navigation = createSimpleContext({
+  name: "Navigation",
+  init: () => {
+    const platform = usePlatform();
+    const { peopleEnabled } = platform;
+    const { activeServerId } = useServers();
+    const { gameStudioDraft, gameStudioAvailable } = useUsage();
+    const { currentTeamMember, directPeople } = usePresence();
+    const {
+      agentList,
+      studioProjects,
+      activeAgent,
+      activeAgentId,
+      setActiveAgentId,
+      agentSetupOpen,
+      setAgentSetupOpen,
+      setAgentSetupError,
+      creatingAgent,
+      setSettingsRequest,
+      setExplicitlyOpenedAgentChatId,
+      appendUiError,
+    } = useAgents();
+    const { activeDirectMember, setDirectTyping, clearDirectSelection, openDirectConversation } = useDirectMessages();
+    const channels = useChannels();
+    const channelThreadTabs = useChannelThreadTabs();
+    const agentTasks = useAgentTasks();
+    const agentThreads = useAgentThreads();
+    const windowPage = useWindowPage();
+    const scopeIsCurrent = createScopeGuard();
+    const {
+      pruneInactiveAgentHistory,
+      clearRecentReply,
+      requestConversationRead,
+      loadAgentMessagePage,
+      markAgentMessagesRead,
+    } = useConversation();
+
+    const search = createGlobalSearchVisibility();
+    const [messageFocusRequest, setMessageFocusRequest] = createSignal<MessageFocusRequest | null>(null);
+
+    function selectAgent(agentId: string, tabId?: string): boolean {
+      if (agentSetupOpen() && creatingAgent()) return false;
+      return openAgent(agentId, tabId);
+    }
+
+    function openCreatedAgent(agentId: string): boolean {
+      return openAgent(agentId);
+    }
+
+    function playGame(agentId: string): void {
+      gameStudioDraft().playProject(agentId);
+      windowPage.openGameStudio(null);
+    }
+
+    const isStudioAgent = (agentId: string) => studioProjects().some((project) => project.id === agentId);
+
+    function canOpenAgent(agentId: string): boolean {
+      return !isStudioAgent(agentId) || (!platform.secondaryWindow && gameStudioAvailable());
+    }
+
+    function openAgent(agentId: string, tabId?: string): boolean {
+      cancelChatLinkRequest();
+      if (isStudioAgent(agentId)) {
+        if (canOpenAgent(agentId)) {
+          gameStudioDraft().selectProject(agentId);
+          windowPage.openGameStudio(null);
+        }
+        return false;
+      }
+      if (tabId !== undefined) agentThreads.open(agentId, tabId);
+      const chatWindow = platform.chatWindow;
+      if (chatWindow && agentId !== chatWindow.agentId) {
+        void appPort().openChatWindow({ serverId: chatWindow.serverId, agentId });
+        return false;
+      }
+      const pageWindow = platform.emailWindow ?? platform.dashboardWindow;
+      if (pageWindow) {
+        void appPort().openChatWindow({ serverId: pageWindow.serverId, agentId });
+        return false;
+      }
+      windowPage.showAgents();
+      channels.close();
+      const previousAgentId = activeAgentId();
+      if (previousAgentId && previousAgentId !== agentId) pruneInactiveAgentHistory(previousAgentId);
+      setAgentSetupOpen(false);
+      setAgentSetupError(null);
+      setDirectTyping(false);
+      clearDirectSelection();
+      clearRecentReply(agentId);
+      setExplicitlyOpenedAgentChatId(agentId);
+      setActiveAgentId(agentId);
+      requestConversationRead(agentId, true);
+      return true;
+    }
+
+    async function selectDirectMember(memberId: string): Promise<void> {
+      if (agentSetupOpen() && creatingAgent()) return;
+      if (!peopleEnabled || !currentTeamMember() || !directPeople().some((member) => member.id === memberId)) return;
+      cancelChatLinkRequest();
+      windowPage.showAgents();
+      channels.close();
+      const previousAgentId = activeAgentId();
+      if (previousAgentId) pruneInactiveAgentHistory(previousAgentId);
+      setExplicitlyOpenedAgentChatId(null);
+      setAgentSetupOpen(false);
+      setAgentSetupError(null);
+      setSettingsRequest(null);
+      await openDirectConversation(memberId);
+    }
+
+    const searchVisibleGlobalMessages = createVisibleMessageSearch();
+    const searchHitThreads = new Map<string, string>();
+    const searchHitKey = (agentId: string, messageId: string) => `${agentId}\n${messageId}`;
+
+    async function searchGlobalMessages(
+      query: string,
+      cursor?: string,
+    ): Promise<GlobalSearchPage<{ agentId: string; message: AgentMessage }>> {
+      const analytics = desktopAnalytics.scope();
+      try {
+        const page = await searchVisibleGlobalMessages(
+          (next) =>
+            appPort().agent.searchConversationMessages({
+              query,
+              ...(next === undefined ? {} : { cursor: next }),
+              limit: 100,
+              includeSideThreads: true,
+            }),
+          cursor,
+        );
+        if (cursor === undefined) searchHitThreads.clear();
+        for (const result of page.results) {
+          if (result.taskId) searchHitThreads.set(searchHitKey(result.agentId, result.message.id), result.taskId);
+        }
+        if (cursor === undefined) {
+          analytics.track("search_action", { scope: "global", result: "succeeded", result_count: page.total });
+        }
+        return {
+          results: page.results.map((result) => ({
+            agentId: result.agentId,
+            message: toAgentMessage(result.message, result.agentId),
+          })),
+          total: page.total,
+          nextCursor: page.nextCursor,
+        };
+      } catch (error) {
+        if (cursor === undefined) {
+          analytics.track("search_action", { scope: "global", result: "failed", failure_code: "search_failed" });
+        }
+        throw error;
+      }
+    }
+
+    function selectGlobalSearchMessage(agentId: string, messageId: string): void {
+      const taskId = searchHitThreads.get(searchHitKey(agentId, messageId));
+      if (taskId) {
+        agentThreads.open(agentId, taskId);
+        selectAgent(agentId);
+        return;
+      }
+      if (!selectAgent(agentId)) return;
+      void openAgentMessage(agentId, messageId);
+    }
+
+    async function openAgentMessage(
+      agentId: string,
+      messageId: string,
+      options?: MessageFocusOptions,
+    ): Promise<boolean> {
+      const serverId = activeServerId();
+      await Promise.resolve();
+      if (!scopeIsCurrent()) return false;
+      try {
+        const page = await loadAgentMessagePage(agentId, messageId);
+        if (!page) return false;
+        setMessageFocusRequest({ ownerId: agentId, messageId, nonce: Date.now(), ...options });
+        try {
+          let readBoundary = page.messages.at(-1)?.id ?? messageId;
+          try {
+            if (!scopeIsCurrent()) return true;
+            const latestPage = await appPort().agent.readConversationPage({
+              agentId,
+              anchor: { type: "latest" },
+              limit: 1,
+            });
+            if (!scopeIsCurrent()) return true;
+            readBoundary = latestPage.messages.at(-1)?.id ?? readBoundary;
+          } catch {}
+          await markAgentMessagesRead(agentId, readBoundary, serverId);
+        } catch (error) {
+          appendUiError(agentId, error, currentText().t("chat.errorStatus.readState"), serverId);
+        }
+        return true;
+      } catch (error) {
+        const shownChat = openChat();
+        if (scopeIsCurrent() && shownChat?.kind === "agent" && shownChat.id === agentId) {
+          const { t } = currentText();
+          actionToast.error(t("app.errorStatus.messageLoad"), {
+            id: MESSAGE_OPEN_FAILED_TOAST_ID,
+            error,
+            fallback: t("app.error.actionFailed"),
+          });
+        }
+        return false;
+      }
+    }
+
+    async function openChannelMessage(channelId: string, messageId: string): Promise<void> {
+      await Promise.resolve();
+      if (!scopeIsCurrent()) return;
+      const found = await channels.openMessage(channelId, messageId);
+      if (!scopeIsCurrent()) return;
+      if (!found) {
+        if (channels.state.selectedId === channelId)
+          actionToast.error(currentText().t("app.errorStatus.messageLoad"), { id: MESSAGE_OPEN_FAILED_TOAST_ID });
+        return;
+      }
+      setMessageFocusRequest({ ownerId: channelId, messageId, nonce: Date.now() });
+    }
+
+    const threadShown = (agentId: string, thread: string | undefined): boolean => {
+      if (thread === undefined || thread === MAIN_THREAD_ID) return true;
+      if (thread === DRAFT_THREAD_ID) return agentThreads.hasDraft(agentId);
+      return agentThreads.openIds(agentId).includes(thread);
+    };
+    const history = createChatHistory((entry) => {
+      if (entry.kind === "agent") {
+        return agentList().some((agent) => agent.id === entry.id) && threadShown(entry.id, entry.thread);
+      }
+      if (entry.kind === "channel") {
+        return (
+          channels.supported() &&
+          !channelThreadTabs.hidden(entry.id) &&
+          channels.state.channels.some(
+            (channel) => channel.id === (channels.parentOf(entry.id) ?? entry.id) && !channel.archived,
+          )
+        );
+      }
+      return peopleEnabled && directPeople().some((member) => member.id === entry.id);
+    });
+    let historyTarget: number | null = null;
+
+    const currentChat = (): ChatHistoryEntry | null => {
+      if (agentSetupOpen()) return null;
+      const { selectedId } = channels.state;
+      const channelId = channels.isDraft(selectedId) ? channels.openChannelId() : selectedId;
+      if (channelId) return { kind: "channel", id: channelId };
+      const member = activeDirectMember();
+      if (member) return { kind: "person", id: member.id };
+      const agent = activeAgent();
+      if (!agent) return null;
+      if (!agentTasks.snapshot(agent.id)) return { kind: "agent", id: agent.id };
+      return { kind: "agent", id: agent.id, thread: agentThreads.activeId(agent.id) };
+    };
+    const openChat = (): ChatHistoryEntry | null => (windowPage.page() === "agents" ? currentChat() : null);
+    const chatUnderPage = (): ChatHistoryEntry | null => (windowPage.page() === "agents" ? null : currentChat());
+    createEffect(
+      () => {
+        const entry = openChat();
+        return entry ? `${entry.kind}:${entry.id}:${entry.thread ?? ""}` : null;
+      },
+      () =>
+        untrack(() => {
+          const entry = openChat();
+          if (!entry) return;
+          history.record(entry, historyTarget);
+          historyTarget = null;
+        }),
+    );
+
+    function goInHistory(offset: 1 | -1): void {
+      const index = history.nearest(offset);
+      const entry = history.entryAt(index);
+      if (!entry) return;
+      historyTarget = index;
+      if (entry.kind === "agent") selectAgent(entry.id, entry.thread);
+      else if (entry.kind === "channel") void channels.open(entry.id);
+      else void selectDirectMember(entry.id);
+    }
+    const goBack = () => {
+      const pageBack = windowPage.pageBack();
+      if (pageBack) pageBack.back();
+      else if (chatUnderPage()) windowPage.showAgents();
+      else goInHistory(-1);
+    };
+    const goForward = () => goInHistory(1);
+
+    createShortcut("back", goBack);
+    createShortcut("forward", goForward);
+
+    onSettled(() => {
+      const onMouseUp = (event: MouseEvent) => {
+        if (event.defaultPrevented || insideOverlay(event.target)) return;
+        if (event.button === 3) goBack();
+        else if (event.button === 4) goForward();
+      };
+      window.addEventListener("mouseup", onMouseUp);
+      const stopSwipes = appPort().onNavigationSwipe((direction) => {
+        if (insideOverlay(document.activeElement)) return;
+        if (direction === "back") goBack();
+        else goForward();
+      });
+      return () => {
+        window.removeEventListener("mouseup", onMouseUp);
+        stopSwipes();
+      };
+    });
+
+    return {
+      selectAgent,
+      canOpenAgent,
+      playGame,
+      openCreatedAgent,
+      selectDirectMember,
+      openAgentMessage,
+      openChannelMessage,
+      messageFocusRequest,
+      globalSearchOpen: search.open,
+      setGlobalSearchVisibility: search.setOpen,
+      globalSearchOpener: search.opener,
+      globalSearchOpenedByKeyboard: search.openedByKeyboard,
+      openSearchFromSidebar: search.openFromSidebar,
+      searchGlobalMessages,
+      selectGlobalSearchMessage,
+      chatHistory: {
+        previous: history.previous,
+        next: history.next,
+        pageBack: windowPage.pageBack,
+        chatUnderPage,
+        goBack,
+        goForward,
+      },
+    };
+  },
+});
+
+export const NavigationProvider = Navigation.provider;
+export const useNavigation = Navigation.use;

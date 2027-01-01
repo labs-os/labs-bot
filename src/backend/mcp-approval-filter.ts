@@ -1,0 +1,205 @@
+import { type AgentProviderId, isKeyOnlyProvider } from "@openbot/contracts/agent-providers";
+import { type DynamicRecord, isDynamicRecord } from "@openbot/contracts/runtime-values";
+import { refusesForApproval } from "./mcp-approval-relay";
+
+export const OPENCODE_SENDS_MCP_FORMS_SINCE: string | null = null;
+
+const CLIENT_CAPABILITIES_META = "io.modelcontextprotocol/clientCapabilities";
+
+export function openCodeHidesMcpForms(version: string | null, sendsFormsSince: string | null): boolean {
+  const current = version === null ? null : versionParts(version);
+  const fixed = sendsFormsSince === null ? null : versionParts(sendsFormsSince);
+  if (current === null || fixed === null) return true;
+  for (const [index, part] of current.entries()) {
+    const other = fixed[index] ?? 0;
+    if (part !== other) return part < other;
+  }
+  return false;
+}
+
+const LONG_HELD_CALL_MS = 180_000;
+const MINUTE_HELD_CALL_MS = 60_000;
+const UNKNOWN_HELD_CALL_MS = 30_000;
+const NO_HELD_CALL_MS = 0;
+
+const HELD_CALL_MS: Partial<Record<AgentProviderId, number>> = {
+  claude: LONG_HELD_CALL_MS,
+  codex: LONG_HELD_CALL_MS,
+  cline: MINUTE_HELD_CALL_MS,
+  cursor: MINUTE_HELD_CALL_MS,
+  grok: MINUTE_HELD_CALL_MS,
+  kimi: MINUTE_HELD_CALL_MS,
+  mistral: MINUTE_HELD_CALL_MS,
+  pi: MINUTE_HELD_CALL_MS,
+};
+
+export function heldCallLimitMs(provider: AgentProviderId | undefined, openCodeVersion: string | null): number {
+  if (provider && isKeyOnlyProvider(provider)) return MINUTE_HELD_CALL_MS;
+  if (provider !== "opencode") return (provider && HELD_CALL_MS[provider]) ?? UNKNOWN_HELD_CALL_MS;
+  const [major = 0] = (openCodeVersion === null ? null : versionParts(openCodeVersion)) ?? [];
+  return major >= 2 ? LONG_HELD_CALL_MS : NO_HELD_CALL_MS;
+}
+
+const HELD_CALL_MARGIN_MS = 15_000;
+
+export function heldCallAnswerMs(limitMs: number): number {
+  return limitMs - Math.min(HELD_CALL_MARGIN_MS, limitMs / 6);
+}
+
+function versionParts(version: string): number[] | null {
+  const match = /^(\d+)\.(\d+)\.(\d+)$/u.exec(version.trim());
+  return match ? match.slice(1).map(Number) : null;
+}
+
+export function withoutElicitation(body: Buffer<ArrayBuffer>, contentType: string | undefined): Buffer<ArrayBuffer> {
+  if (!contentType?.toLowerCase().includes("json") || !body.includes('"elicitation"')) return body;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body.toString("utf8"));
+  } catch {
+    return body;
+  }
+  const messages: unknown[] = Array.isArray(parsed) ? parsed : [parsed];
+  if (!messages.every(isDynamicRecord)) return body;
+  const stripped = messages.map(messageWithoutElicitation);
+  if (stripped.every((message, index) => message === messages[index])) return body;
+  return Buffer.from(JSON.stringify(Array.isArray(parsed) ? stripped : stripped[0]));
+}
+
+function messageWithoutElicitation(message: DynamicRecord): DynamicRecord {
+  if (!isDynamicRecord(message.params)) return message;
+  let params = message.params;
+  if (message.method === "initialize" && hasElicitation(params.capabilities))
+    params = { ...params, capabilities: capabilitiesWithoutElicitation(params.capabilities) };
+  const meta = params._meta;
+  if (isDynamicRecord(meta) && hasElicitation(meta[CLIENT_CAPABILITIES_META]))
+    params = {
+      ...params,
+      _meta: { ...meta, [CLIENT_CAPABILITIES_META]: capabilitiesWithoutElicitation(meta[CLIENT_CAPABILITIES_META]) },
+    };
+  return params === message.params ? message : { ...message, params };
+}
+
+function hasElicitation(capabilities: unknown): capabilities is DynamicRecord {
+  return isDynamicRecord(capabilities) && Object.hasOwn(capabilities, "elicitation");
+}
+
+function capabilitiesWithoutElicitation(capabilities: DynamicRecord): DynamicRecord {
+  return Object.fromEntries(Object.entries(capabilities).filter(([key]) => key !== "elicitation"));
+}
+
+export interface ApprovalRefusalRewriter {
+  push: (chunk: string) => string;
+  end: () => string;
+}
+
+export function approvalRefusalRewriter(
+  contentType: string | null,
+  serverUrl: string,
+  explanation: string,
+): ApprovalRefusalRewriter {
+  const refusal: Refusal = { explanation, readsText: googleServer(serverUrl) };
+  return answerRewriter(contentType, (message) => explainedMessage(message, refusal));
+}
+
+type ExplainMessage = (message: DynamicRecord) => DynamicRecord;
+
+export function answerRewriter(
+  contentType: string | null,
+  explain: ExplainMessage,
+  jsonLimit = JSON_REWRITE_LIMIT,
+): ApprovalRefusalRewriter {
+  const type = contentType?.toLowerCase() ?? "";
+  if (type.includes("text/event-stream")) return eventStreamRewriter(explain);
+  if (type.includes("json")) return jsonRewriter(explain, jsonLimit);
+  return { push: (chunk) => chunk, end: () => "" };
+}
+
+interface Refusal {
+  explanation: string;
+  readsText: boolean;
+}
+
+export function googleServer(url: string): boolean {
+  return URL.canParse(url) && new URL(url).hostname.endsWith(".googleapis.com");
+}
+
+function eventStreamRewriter(explain: ExplainMessage): ApprovalRefusalRewriter {
+  let pending = "";
+  const take = (final: boolean) => {
+    let output = "";
+    for (let match = EVENT_END.exec(pending); match; match = EVENT_END.exec(pending)) {
+      output += explainedEvent(pending.slice(0, match.index), explain) + match[0];
+      pending = pending.slice(match.index + match[0].length);
+    }
+    if (final && pending) output += explainedEvent(pending, explain);
+    if (final) pending = "";
+    return output;
+  };
+  return {
+    push: (chunk) => {
+      pending += chunk;
+      return take(false);
+    },
+    end: () => take(true),
+  };
+}
+
+const EVENT_END = /\r\n\r\n|\n\n|\r\r/u;
+
+function explainedEvent(event: string, explain: ExplainMessage): string {
+  const lines = event.split(/\r\n|\n|\r/u);
+  const data = lines.filter((line) => line.startsWith("data:"));
+  if (data.length === 0) return event;
+  const explained = explainedJson(
+    data.map((line) => line.slice("data:".length).replace(/^ /u, "")).join("\n"),
+    explain,
+  );
+  if (explained === null) return event;
+  return [...lines.filter((line) => !line.startsWith("data:")), `data: ${explained}`].join("\n");
+}
+
+function jsonRewriter(explain: ExplainMessage, limit: number): ApprovalRefusalRewriter {
+  let pending: string | null = "";
+  return {
+    push: (chunk) => {
+      if (pending === null) return chunk;
+      pending += chunk;
+      if (pending.length <= limit) return "";
+      const output = pending;
+      pending = null;
+      return output;
+    },
+    end: () => {
+      if (pending === null) return "";
+      const output = explainedJson(pending, explain) ?? pending;
+      pending = null;
+      return output;
+    },
+  };
+}
+
+const JSON_REWRITE_LIMIT = 1024 * 1024;
+
+function explainedJson(text: string, explain: ExplainMessage): string | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  const messages: unknown[] = Array.isArray(parsed) ? parsed : [parsed];
+  if (!messages.every(isDynamicRecord)) return null;
+  const explained = messages.map(explain);
+  if (explained.every((message, index) => message === messages[index])) return null;
+  return JSON.stringify(Array.isArray(parsed) ? explained : explained[0]);
+}
+
+function explainedMessage(message: DynamicRecord, refusal: Refusal): DynamicRecord {
+  const { error, result } = message;
+  if (isDynamicRecord(error) && isDynamicRecord(error.data) && hasElicitation(error.data.requiredCapabilities))
+    return { ...message, error: { ...error, message: refusal.explanation } };
+  if (refusal.readsText && isDynamicRecord(result) && result.isError === true && refusesForApproval(result.content))
+    return { ...message, result: { ...result, content: [{ type: "text", text: refusal.explanation }] } };
+  return message;
+}

@@ -1,0 +1,752 @@
+{
+  "$schema": "https://biomejs.dev/schemas/2.5.13/schema.json",
+  "plugins": [
+    "./tools/biome/anti-slop/rules/no-known-value-widening.grit",
+    "./tools/biome/anti-slop/rules/no-module-mocking.grit",
+    "./tools/biome/anti-slop/rules/no-object-parameters.grit",
+    "./tools/biome/anti-slop/rules/no-reflect-escapes.grit",
+    "./tools/biome/anti-slop/rules/no-unknown-returns.grit",
+    "./tools/biome/anti-slop/rules/no-unknown-type-aliases.grit",
+    "./tools/biome/anti-slop/rules/no-unsafe-dictionary-type.grit"
+  ],
+  "files": {
+    "includes": [
+      "**",
+      "!!.codex",
+      "!!.claude",
+      "!node_modules",
+      "!!out",
+      "!!out-*",
+      "!!build",
+      "!!dist",
+      "!!storybook-static",
+      "!!**/dist",
+      "!!**/.wrangler",
+      "!!apps/mobile/.expo",
+      "!!apps/mobile/android",
+      "!!apps/mobile/ios",
+      "!apps/mobile/expo-env.d.ts",
+      "!apps/mobile/src/uniwind-types.d.ts",
+      "!**/routeTree.gen.ts",
+      "!tools/biome/anti-slop",
+      "!tools/ui-foundation/fixtures",
+      "!!coverage",
+      "!!.openbot-build",
+      "!!scripts/provider-live/.e2e",
+      "!!Agents",
+      "!!Bots",
+      "!!Shared",
+      "!!.worktrees",
+      "!!.agents",
+      "!packages/whatsapp/vendor",
+      "!marketplace/production-catalog/bundles"
+    ]
+  },
+  "formatter": {
+    "enabled": true,
+    "indentStyle": "space",
+    "indentWidth": 2,
+    "lineWidth": 120
+  },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "recommended",
+      "a11y": {
+        "noLabelWithoutControl": {
+          "level": "error",
+          "options": {
+            "inputComponents": ["Input", "Textarea", "NativeSelect"]
+          }
+        }
+      },
+      "complexity": {
+        "noBannedTypes": "error",
+        "noUselessTypeConstraint": "error"
+      },
+      "nursery": {
+        "noUnsafeTypeAssertion": "error",
+        "useReduceTypeParameter": "error"
+      },
+      "style": {
+        "noNonNullAssertion": "error",
+        "useAsConstAssertion": "error"
+      },
+      "suspicious": {
+        "noExplicitAny": "error",
+        "noFocusedTests": "error",
+        "noSkippedTests": "warn"
+      }
+    }
+  },
+  "assist": {
+    "actions": {
+      "source": {
+        "organizeImports": "on"
+      }
+    }
+  },
+  "overrides": [
+    {
+      "includes": ["src/renderer/src/styles/app-shell.css"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noDescendingSpecificity": "off"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["packages/contracts/src/**/*.ts", "packages/team-client/src/**/*.ts"],
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noNodejsModules": "error"
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/**/*.ts",
+        "src/**/*.tsx",
+        "scripts/**/*.ts",
+        "packages/**/*.ts",
+        "!scripts/build-remote-desktop-runtime.ts",
+        "!scripts/create-remote-desktop-release-manifest.ts",
+        "!scripts/native-runtime-lock.ts",
+        "!scripts/package-remote-desktop-runtime.ts",
+        "!scripts/remote-desktop-runtime-release.ts"
+      ],
+      "linter": {
+        "rules": {
+          "suspicious": {
+            "noConsole": "error"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/**/*.ts", "src/**/*.tsx"],
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noUndeclaredDependencies": "error"
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/renderer/src/**/*.ts",
+        "src/renderer/src/**/*.tsx",
+        "packages/ui/src/**/*.ts",
+        "packages/ui/src/**/*.tsx"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": ["**/main/**", "**/backend/**", "**/preload/**"],
+                    "message": "The renderer reaches main only through the IPC contract. Declare a channel in packages/contracts and go through window.openbot."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/main/**/*.ts", "src/backend/**/*.ts", "src/preload/**/*.ts"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": ["**/renderer/**"],
+                    "message": "Nothing behind the trust boundary imports renderer code. Share the type through packages/contracts instead."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["packages/contracts/src/**/*.ts"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "electron",
+                      "electron/**",
+                      "solid-js",
+                      "solid-js/**",
+                      "@solidjs/**",
+                      "cloudflare:*",
+                      "@cloudflare/**",
+                      "@anthropic-ai/**",
+                      "@openai/**",
+                      "openai",
+                      "**/src/main/**",
+                      "**/src/backend/**",
+                      "**/src/preload/**",
+                      "**/src/renderer/**",
+                      "**/apps/**"
+                    ],
+                    "message": "Contracts are shared by every surface. Keep them free of Electron, SolidJS, provider, Cloudflare and application code."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["apps/auth-api/src/server/**/*.ts", "apps/auth-api/src/worker-entry.ts"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "electron",
+                      "electron/**",
+                      "@openbot/renderer-preview",
+                      "@openbot/renderer-web",
+                      "**/src/main/**",
+                      "**/src/backend/**",
+                      "**/src/preload/**",
+                      "**/src/renderer/**"
+                    ],
+                    "message": "The account server does not import desktop implementation files. Share the type through packages/contracts."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["**/*.test.ts", "**/*.test.tsx"],
+      "plugins": [
+        "./tools/biome/anti-slop/rules/no-class-assertions.grit",
+        "./tools/biome/anti-slop/rules/no-style-assertions.grit",
+        "./tools/biome/anti-slop/rules/no-dom-containment-assertions.grit",
+        "./tools/biome/anti-slop/rules/no-title-copy-assertions.grit",
+        "./tools/biome/anti-slop/rules/no-active-element-assertions.grit",
+        "./tools/biome/anti-slop/rules/no-inner-html-assertions.grit",
+        "./tools/biome/anti-slop/rules/no-dom-traversal-assertions.grit",
+        "./tools/biome/anti-slop/rules/no-icon-query-assertions.grit",
+        "./tools/biome/anti-slop/rules/no-snapshot-tests.grit",
+        "./tools/biome/anti-slop/rules/no-testid-queries.grit",
+        "./tools/biome/anti-slop/rules/no-class-selector-queries.grit",
+        "./tools/biome/anti-slop/rules/no-sleep-in-tests.grit",
+        "./tools/biome/anti-slop/rules/no-waitfor-timeout.grit"
+      ]
+    },
+    {
+      "includes": ["src/renderer/**", "packages/ui/**", "packages/brand/**", "apps/auth-api/**", ".storybook/**"],
+      "plugins": [
+        "./tools/biome/anti-slop/rules/no-collections-in-stores.grit",
+        "./tools/biome/anti-slop/rules/no-cleanup-in-effect-callbacks.grit"
+      ]
+    },
+    {
+      "includes": [
+        "src/backend/**",
+        "src/main/**",
+        "!src/backend/database/sqlite-transaction.ts",
+        "!src/backend/agent-data/agent-database-transaction.ts"
+      ],
+      "plugins": ["./tools/biome/anti-slop/rules/no-raw-sqlite-transaction.grit"]
+    },
+    {
+      "includes": ["**/*.stories.ts", "**/*.stories.tsx"],
+      "plugins": ["./tools/ui-foundation/no-story-play.grit"]
+    },
+    {
+      "includes": [
+        "src/renderer/src/**/*.ts",
+        "src/renderer/src/**/*.tsx",
+        "packages/ui/src/**/*.ts",
+        "packages/ui/src/**/*.tsx",
+        "apps/mobile/src/**/*.ts",
+        "apps/mobile/src/**/*.tsx",
+        "!**/*.test.ts",
+        "!**/*.test.tsx",
+        "!**/*.stories.tsx",
+        "!src/renderer/src/preview/**",
+        "!src/renderer/src/setupTests.ts"
+      ],
+      "plugins": [
+        "./tools/ui-foundation/no-hardcoded-ui-text.grit",
+        "./tools/ui-foundation/no-hardcoded-ui-message.grit"
+      ]
+    },
+    {
+      "includes": ["packages/ui/src/**/*.ts", "packages/ui/src/**/*.tsx"],
+      "plugins": ["./tools/ui-foundation/no-desktop-preload.grit"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": ["**/renderer/**", "**/main/**", "**/backend/**", "**/preload/**"],
+                    "message": "Shared UI receives data and actions through props; do not import application or platform implementations."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["apps/mobile/src/**/*.ts", "apps/mobile/src/**/*.tsx"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": ["lucide-react-native", "lucide-react-native/**"],
+                    "message": "Import OpenBot icons and their types from @/shared/ui/icons."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["apps/mobile/src/shared/lib/haptics.ts"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": ["lucide-react-native", "lucide-react-native/**"],
+                    "message": "Import OpenBot icons and their types from @/shared/ui/icons."
+                  }
+                ],
+                "paths": {
+                  "react-native": {
+                    "importNames": ["Text"],
+                    "message": "Use HeroUI Native text components instead of importing Text directly from react-native."
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "apps/mobile/src/features/chat/components/chat-code-block.tsx",
+        "apps/mobile/src/features/chat/components/chat-composer.tsx",
+        "apps/mobile/src/features/chat/components/chat-markdown.tsx",
+        "apps/mobile/src/features/chat/components/code-document.tsx",
+        "apps/mobile/src/features/chat/components/streaming-tail-text.tsx"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": ["lucide-react-native", "lucide-react-native/**"],
+                    "message": "Import OpenBot icons and their types from @/shared/ui/icons."
+                  },
+                  {
+                    "group": ["expo-haptics", "expo-haptics/**"],
+                    "message": "Use the wrapper in @/shared/lib/haptics instead of importing expo-haptics directly."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "apps/mobile/src/**/*.ts",
+        "apps/mobile/src/**/*.tsx",
+        "!apps/mobile/src/shared/lib/haptics.ts",
+        "!apps/mobile/src/features/chat/components/chat-code-block.tsx",
+        "!apps/mobile/src/features/chat/components/chat-composer.tsx",
+        "!apps/mobile/src/features/chat/components/chat-markdown.tsx",
+        "!apps/mobile/src/features/chat/components/code-document.tsx",
+        "!apps/mobile/src/features/chat/components/streaming-tail-text.tsx"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": ["lucide-react-native", "lucide-react-native/**"],
+                    "message": "Import OpenBot icons and their types from @/shared/ui/icons."
+                  },
+                  {
+                    "group": ["expo-haptics", "expo-haptics/**"],
+                    "message": "Use the wrapper in @/shared/lib/haptics instead of importing expo-haptics directly."
+                  }
+                ],
+                "paths": {
+                  "react-native": {
+                    "importNames": ["Text"],
+                    "message": "Use HeroUI Native text components instead of importing Text directly from react-native."
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["apps/mobile/src/**/*.ts", "apps/mobile/src/**/*.tsx", "!apps/mobile/src/**/*.generated.ts"],
+      "plugins": ["./tools/biome/anti-slop/rules/no-locale-string-in-mobile.grit"]
+    },
+    {
+      "includes": ["src/backend/**/*.ts"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": ["**/renderer/**"],
+                    "message": "Nothing behind the trust boundary imports renderer code. Share the type through packages/contracts instead."
+                  },
+                  {
+                    "group": ["**/main/**"],
+                    "message": "Backend modules cannot import src/main. Direction is main -> backend."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/backend/database/**/*.ts"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": ["**/renderer/**"],
+                    "message": "Nothing behind the trust boundary imports renderer code. Share the type through packages/contracts instead."
+                  },
+                  {
+                    "group": ["**/main/**"],
+                    "message": "Backend modules cannot import src/main. Direction is main -> backend."
+                  },
+                  {
+                    "group": ["../openbot-database", "../openbot-database.ts"],
+                    "message": "Database controllers cannot import the openbot-database facade."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/backend/attachment-files.ts"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": ["**/renderer/**"],
+                    "message": "Nothing behind the trust boundary imports renderer code. Share the type through packages/contracts instead."
+                  },
+                  {
+                    "group": ["**/main/**"],
+                    "message": "Backend modules cannot import src/main. Direction is main -> backend."
+                  },
+                  {
+                    "group": ["./mailbox-store", "./openbot-database", "node:sqlite"],
+                    "message": "attachment-files.ts owns filesystem operations only; keep database writes outside it."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/backend/agent-data/agent-database-host.ts"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": ["electron", "electron/**", "**/openbot-database*", "**/main/**", "**/renderer/**"],
+                    "message": "agent-database-host.ts runs in an isolated process and may import only node:*, effect, and local protocol files."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/preload/**/*.ts"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": ["**/renderer/**"],
+                    "message": "Nothing behind the trust boundary imports renderer code. Share the type through packages/contracts instead."
+                  },
+                  {
+                    "group": ["**/main/**", "**/backend/**"],
+                    "message": "Preload bridges IPC channels only; do not import main or backend implementation files."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/main/ipc/**/*.ts"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": ["**/renderer/**"],
+                    "message": "Nothing behind the trust boundary imports renderer code. Share the type through packages/contracts instead."
+                  },
+                  {
+                    "group": ["../index", "../index.ts"],
+                    "message": "IPC modules receive dependencies via typed parameters; do not import src/main/index.ts."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["packages/team-client/src/**/*.ts"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "electron",
+                      "electron/**",
+                      "solid-js",
+                      "solid-js/**",
+                      "react",
+                      "react/**",
+                      "react-native",
+                      "react-native/**",
+                      "**/src/main/**",
+                      "**/src/backend/**",
+                      "**/src/preload/**",
+                      "**/src/renderer/**",
+                      "**/apps/**"
+                    ],
+                    "message": "packages/team-client must stay platform-neutral."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["packages/team-client/src/index.ts"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "electron",
+                      "electron/**",
+                      "solid-js",
+                      "solid-js/**",
+                      "react",
+                      "react/**",
+                      "react-native",
+                      "react-native/**",
+                      "**/src/main/**",
+                      "**/src/backend/**",
+                      "**/src/preload/**",
+                      "**/src/renderer/**",
+                      "**/apps/**"
+                    ],
+                    "message": "packages/team-client must stay platform-neutral."
+                  },
+                  {
+                    "group": ["@openbot/contracts/team-protocol", "@openbot/contracts/team-protocol/**"],
+                    "message": "Do not re-export @openbot/contracts/team-protocol from packages/team-client/src/index.ts."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["apps/auth-api/src/objects-entry.ts", "apps/auth-api/src/server/*-object.ts"],
+      "plugins": ["./tools/biome/anti-slop/rules/no-set-interval-in-do.grit"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "electron",
+                      "electron/**",
+                      "@openbot/renderer-preview",
+                      "@openbot/renderer-web",
+                      "**/src/main/**",
+                      "**/src/backend/**",
+                      "**/src/preload/**",
+                      "**/src/renderer/**"
+                    ],
+                    "message": "The account server does not import desktop implementation files. Share the type through packages/contracts."
+                  },
+                  {
+                    "group": ["@openbot/i18n", "@openbot/i18n/**"],
+                    "message": "Do not import translation catalogs into Durable Object bundles."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["apps/auth-api/src/**/*.ts", "apps/auth-api/src/**/*.tsx", "!**/*.test.ts", "!**/*.test.tsx"],
+      "plugins": ["./tools/biome/anti-slop/rules/no-unbound-worker-fetch.grit"]
+    },
+    {
+      "includes": [
+        "apps/browser-extension/src/**/*.ts",
+        "apps/browser-extension/src/**/*.tsx",
+        "apps/obsidian-plugin/src/**/*.ts",
+        "apps/site-router/src/**/*.ts",
+        "apps/mobile-updates/src/**/*.ts",
+        "remote/api/src/**/*.ts"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "electron",
+                      "electron/**",
+                      "**/src/main/**",
+                      "**/src/backend/**",
+                      "**/src/preload/**",
+                      "**/src/renderer/**"
+                    ],
+                    "message": "Non-desktop workspaces cannot import Electron or desktop implementation files."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "javascript": {
+    "formatter": {
+      "quoteStyle": "double",
+      "semicolons": "always"
+    },
+    "jsxRuntime": "transparent"
+  },
+  "css": {
+    "parser": {
+      "tailwindDirectives": true
+    }
+  }
+}

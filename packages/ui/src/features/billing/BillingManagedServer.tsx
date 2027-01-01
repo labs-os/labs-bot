@@ -1,0 +1,211 @@
+import { type BillingServerPlan, serverStorageGb } from "@openbot/contracts/billing";
+import type { CancelFeedback } from "@openbot/contracts/cancel-feedback";
+import type { HostedServerSummary } from "@openbot/contracts/hosted-servers";
+import { createEffect, createSignal, createStore, Show } from "solid-js";
+import { useText } from "../../text";
+import { toast } from "../../toast";
+import { HOSTED_SERVER_STATE_LABELS } from "../settings/hosted-server-state-labels";
+import type { SettingsHostedServersStore } from "../settings/stores/hosted-servers-store";
+import { BillingServerLifecycle, type BillingServerLifecycleAction } from "./BillingServerLifecycle";
+import { BillingStorageDialog } from "./BillingStorageDialog";
+import { PLAN_NAMES } from "./billing-labels";
+import type { BillingStore } from "./billing-store";
+import { configuredServerDescription } from "./custom-server";
+import { formatPlanPrice } from "./money";
+import { canChangePlan, PlanChangeDialog } from "./PlanChangeDialog";
+import { createPlanMoveProgress } from "./plan-move-progress";
+
+function dialogStart(open: "plans" | "move" | "moving") {
+  return open === "plans" ? {} : { start: open };
+}
+
+export function BillingManagedServer(props: {
+  server: HostedServerSummary;
+  plan: BillingServerPlan;
+  paidThrough: number;
+  billing: BillingStore;
+  hosting: SettingsHostedServersStore;
+}) {
+  const text = useText();
+  const { t, format, errorMessage } = text;
+  const [dialog, setDialog] = createStore<{
+    action: BillingServerLifecycleAction | null;
+    name: string;
+    pending: boolean;
+    error: string | null;
+  }>({ action: null, name: "", pending: false, error: null });
+  const [addingStorage, setAddingStorage] = createSignal(false);
+  const [changingPlan, setChangingPlan] = createSignal<"plans" | "move" | "moving" | null>(null);
+  const moveProgress = createPlanMoveProgress({
+    server: () => props.server,
+    plan: () => props.plan,
+    dialogOpen: () => changingPlan() !== null,
+    loadServers: () => props.hosting.load(),
+    loadBilling: () => props.billing.load(),
+  });
+  createEffect(
+    () => ({
+      requested: props.hosting.state.pendingDelete?.serverId === props.server.serverId,
+      scheduled: props.server.deletionScheduledAt != null,
+    }),
+    ({ requested, scheduled }) => {
+      if (!requested) return;
+      props.hosting.cancelDelete();
+      if (scheduled) return;
+      setDialog((draft) => {
+        draft.action = "delete";
+        draft.name = "";
+        draft.error = null;
+      });
+    },
+  );
+  async function confirm(feedback: CancelFeedback | null) {
+    const action = dialog.action;
+    if (!action || dialog.pending) return;
+    if (action === "delete" && dialog.name !== props.server.name) {
+      setDialog((draft) => {
+        draft.error = t("settings.hostedServers.deleteNameMismatch");
+      });
+      return;
+    }
+    setDialog((draft) => {
+      draft.pending = true;
+      draft.error = null;
+    });
+    try {
+      await props.hosting.lifecycle({
+        expectedPeriodEnd: props.paidThrough,
+        serverId: props.server.serverId,
+        action,
+        timing: "period-end",
+        confirmName: dialog.name,
+        ...(action === "cancel" && feedback ? { feedback } : {}),
+      });
+      await props.billing.load();
+      setDialog((draft) => {
+        draft.action = null;
+      });
+      if (action === "cancel")
+        toast.success(t(feedback ? "billing.cancelReason.thanks" : "billing.cancelReason.cancelled"));
+    } catch (error) {
+      await props.hosting.load();
+      await props.billing.load();
+      setDialog((draft) => {
+        draft.error = errorMessage(error, t("billing.lifecycle.failed"));
+      });
+    } finally {
+      setDialog((draft) => {
+        draft.pending = false;
+      });
+    }
+  }
+  const price = () => formatPlanPrice(text, props.plan);
+  const planDescription = () => {
+    const configured = configuredServerDescription(props.server.configuration, t);
+    if (configured) return configured;
+    return props.plan.scheduledPlan && props.plan.currentPeriodEnd !== null
+      ? t("billing.server.summaryScheduled", {
+          plan: t(PLAN_NAMES[props.plan.plan]),
+          size: format.number(serverStorageGb(props.plan)),
+          next: t(PLAN_NAMES[props.plan.scheduledPlan]),
+          date: format.date(new Date(props.plan.currentPeriodEnd), {
+            day: "numeric",
+            month: "short",
+            year: "numeric",
+            timeZone: "UTC",
+          }),
+        })
+      : t("billing.server.summary", {
+          plan: t(PLAN_NAMES[props.plan.plan]),
+          size: format.number(serverStorageGb(props.plan)),
+        });
+  };
+  return (
+    <>
+      <BillingServerLifecycle
+        name={props.server.name}
+        planDescription={planDescription()}
+        price={price()}
+        paidThrough={props.server.deletionScheduledAt ?? props.paidThrough}
+        statusLabel={
+          props.server.movingTo
+            ? t("settings.hostedServers.state.moving", { plan: t(PLAN_NAMES[props.server.movingTo]) })
+            : t(
+                props.server.restoring
+                  ? "settings.hostedServers.state.restoring"
+                  : HOSTED_SERVER_STATE_LABELS[props.server.state],
+              )
+        }
+        cancelAtPeriodEnd={props.plan.cancelAtPeriodEnd}
+        scheduled={props.server.deletionScheduledAt != null}
+        action={dialog.action}
+        confirmName={dialog.name}
+        pending={dialog.pending}
+        error={dialog.error}
+        onAction={(action) =>
+          setDialog((draft) => {
+            draft.action = action;
+            draft.name = "";
+            draft.error = null;
+          })
+        }
+        onNameChange={(name) =>
+          setDialog((draft) => {
+            draft.name = name;
+            draft.error = null;
+          })
+        }
+        onCancel={() => {
+          if (!dialog.pending)
+            setDialog((draft) => {
+              draft.action = null;
+            });
+        }}
+        onConfirm={(feedback) => void confirm(feedback)}
+        onChangePlan={
+          props.server.deletionScheduledAt == null && canChangePlan(props.plan)
+            ? () => setChangingPlan("plans")
+            : undefined
+        }
+        onMoveNow={
+          props.server.deletionScheduledAt == null && props.plan.move === "pending" && !props.server.movingTo
+            ? () => setChangingPlan("move")
+            : undefined
+        }
+        onShowMove={
+          props.plan.move === "requested" || props.server.movingTo ? () => setChangingPlan("moving") : undefined
+        }
+        onAddStorage={
+          props.server.deletionScheduledAt == null && (props.plan.storageUpgrades?.length ?? 0) > 0
+            ? () => setAddingStorage(true)
+            : undefined
+        }
+        onWake={
+          (props.server.state === "stopped" || props.server.state === "error") && props.server.error !== "plan_ended"
+            ? () => void props.hosting.wake(props.server)
+            : undefined
+        }
+      />
+      <Show when={changingPlan()}>
+        {(start) => (
+          <PlanChangeDialog
+            plan={props.plan}
+            serverName={props.server.name}
+            store={props.billing}
+            {...dialogStart(start())}
+            moveProgress={moveProgress()}
+            onClose={() => setChangingPlan(null)}
+          />
+        )}
+      </Show>
+      <Show when={addingStorage()}>
+        <BillingStorageDialog
+          plan={props.plan}
+          serverName={props.server.name}
+          store={props.billing}
+          onClose={() => setAddingStorage(false)}
+        />
+      </Show>
+    </>
+  );
+}

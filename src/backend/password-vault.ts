@@ -1,0 +1,114 @@
+import type { PasswordManagerId } from "@openbot/contracts/ipc";
+import { isWebProtocol, websiteUrl } from "@openbot/contracts/vault-website";
+import { Effect, Schema } from "effect";
+import { getDomain } from "tldts";
+
+export { isWebProtocol, websiteUrl };
+
+export const PASSWORD_MANAGER_BRANDS = {
+  onepassword: "1Password",
+  bitwarden: "Bitwarden",
+  protonpass: "Proton Pass",
+} as const satisfies Record<PasswordManagerId, string>;
+
+export const PASSWORD_MANAGER_BRAND_NAMES: readonly string[] = Object.values(PASSWORD_MANAGER_BRANDS);
+
+export const OPENBOT_VAULT_LOGIN_PREFIX = "openbot:";
+
+export type VaultAutofill = "anywhere" | "exact" | "never";
+
+export interface VaultWebsite {
+  url: string;
+  autofill: VaultAutofill;
+}
+
+export interface VaultLogin {
+  id: string;
+  title: string;
+  username: string | null;
+  hasOneTimePassword: boolean;
+}
+
+const vaultLoginSchema = Schema.Struct({
+  id: Schema.String,
+  title: Schema.String,
+  username: Schema.NullOr(Schema.String),
+  hasOneTimePassword: Schema.Boolean,
+});
+
+const skippedVaultLoginSchema = Schema.Struct({
+  title: Schema.String,
+  reason: Schema.Literals([
+    "reprompt",
+    "matchRule",
+    "httpWebsite",
+    "onePasswordHttp",
+    "onePasswordExactHost",
+    "onePasswordNeverFill",
+    "onePasswordAddress",
+    "onePasswordItemType",
+  ]),
+});
+export type SkippedVaultLogin = typeof skippedVaultLoginSchema.Type;
+
+export interface VaultLoginReport {
+  logins: VaultLogin[];
+  skipped: SkippedVaultLogin[];
+  checked?: string[];
+  notRefreshed?: string[];
+}
+
+export class PasswordVaultError extends Schema.TaggedError<PasswordVaultError>()("PasswordVaultError", {
+  cause: Schema.Defect(),
+  sources: Schema.optionalKey(Schema.Array(Schema.String)),
+  logins: Schema.optionalKey(Schema.Array(vaultLoginSchema)),
+  skipped: Schema.optionalKey(Schema.Array(skippedVaultLoginSchema)),
+}) {}
+
+export interface PasswordVault {
+  connected(): boolean;
+  loginsFor(origin: string, agentId?: string): Effect.Effect<VaultLogin[] | null, PasswordVaultError>;
+  loginReport?(origin: string, agentId?: string): Effect.Effect<VaultLoginReport | null, PasswordVaultError>;
+  secretFor(
+    loginId: string,
+    origin: string,
+    kind: "password" | "totp",
+    agentId?: string,
+  ): Effect.Effect<string | null, PasswordVaultError>;
+}
+
+export function vaultLoginReport(
+  vault: PasswordVault,
+  origin: string,
+  agentId?: string,
+): Effect.Effect<VaultLoginReport | null, PasswordVaultError> {
+  if (vault.loginReport) return vault.loginReport(origin, agentId);
+  return vault.loginsFor(origin, agentId).pipe(Effect.map((logins) => logins && { logins, skipped: [] }));
+}
+
+export function websiteMatchesOrigin(website: VaultWebsite, origin: string): boolean {
+  if (website.autofill === "never") return false;
+  const page = websiteUrl(origin);
+  const saved = websiteUrl(website.url);
+  if (!page || !saved || !isWebProtocol(saved)) return false;
+  if (page.protocol === "http:") return saved.protocol === "http:" && page.host === saved.host;
+  if (page.protocol !== "https:") return false;
+  if (saved.protocol === "http:") return page.hostname === saved.hostname;
+  if (website.autofill === "exact") return page.host === saved.host;
+  if (page.hostname === saved.hostname) return true;
+  const domain = getDomain(page.hostname, { allowPrivateDomains: true });
+  return domain !== null && domain === getDomain(saved.hostname, { allowPrivateDomains: true });
+}
+
+export function websiteOnSite(website: URL, origin: string): boolean {
+  return websiteMatchesOrigin({ url: `https://${website.host}`, autofill: "anywhere" }, origin);
+}
+
+export function websiteMatchRank(website: VaultWebsite, origin: string): 0 | 1 | 2 | 3 {
+  if (!websiteMatchesOrigin(website, origin)) return 0;
+  const page = websiteUrl(origin);
+  const saved = websiteUrl(website.url);
+  if (page?.host === saved?.host) return 3;
+  if (page?.hostname === saved?.hostname) return 2;
+  return 1;
+}
