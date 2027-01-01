@@ -67,7 +67,7 @@
     "REMOTE_SIGNAL_REBALANCE_HOMES": "",
     "REMOTE_AUTH_WEBHOOK_URL": "https://signal.labs.sa/internal/auth-events",
     "REMOTE_AUTH_WEBHOOK_URLS": "https://signal1.labs.sa/internal/auth-events,https://signal2.labs.sa/internal/auth-events,https://signal-us.labs.sa/internal/auth-events,https://signal-au.labs.sa/internal/auth-events,https://signal-sg.labs.sa/internal/auth-events,https://signal-sfo.labs.sa/internal/auth-events,https://signal-jp.labs.sa/internal/auth-events,https://signal-br.labs.sa/internal/auth-events",
-    "SIGNAL_ENTRY_ZONE_ID": "LABS_SA_CLOUDFLARE_ZONE_ID",
+    "SIGNAL_ENTRY_ZONE_ID": "8c0aeed0242e4e415b6b10bb2a474afe",
     "HOSTED_SERVERS_ENABLED": "true",
     "HOSTED_SERVERS_ALLOWED_USER_IDS": "*",
     "LICENSE_TRIAL_END": "2026-12-01T00:00:00Z",
@@ -152,31 +152,31 @@
     {
       "binding": "DB",
       "database_name": "openbot-auth",
-      "database_id": "0cf7e5c1-63ad-4089-810a-e9eb67dd863d",
+      "database_id": "296e189d-1198-46d6-b237-2e01bfe44718",
       "migrations_dir": "migrations"
     },
     {
       "binding": "BILLING_DB",
       "database_name": "openbot-billing",
-      "database_id": "8c184820-1d86-43e4-9a6d-72b416465d85",
+      "database_id": "7a6fde3b-278f-49b2-a161-fb77a8c02cef",
       "migrations_dir": "migrations-billing"
     },
     {
       "binding": "APPS_DB",
       "database_name": "openbot-apps",
-      "database_id": "084f901a-e6e7-4070-9776-c868090ad97f",
+      "database_id": "d0d924da-d270-4cd4-9311-c07134c5dabe",
       "migrations_dir": "migrations-apps"
     },
     {
       "binding": "HOST_DB",
       "database_name": "openbot-hosts",
-      "database_id": "2745d9c3-f2cd-4bea-bd42-14bd87b3c330",
+      "database_id": "0d0288ee-d245-4ea6-8acd-0ec08bb71a17",
       "migrations_dir": "migrations-hosts"
     },
     {
       "binding": "SIGNIN_DB",
       "database_name": "openbot-signin",
-      "database_id": "734f8ec4-0ef5-40cb-878a-ec5e031638fb",
+      "database_id": "1729e7a7-d15f-48d0-adde-29020205cdd5",
       "migrations_dir": "migrations-signin"
     }
   ],
